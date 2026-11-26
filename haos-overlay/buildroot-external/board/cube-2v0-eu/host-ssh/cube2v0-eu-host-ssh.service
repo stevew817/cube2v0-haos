@@ -1,0 +1,14 @@
+[Unit]
+Description=Install development host SSH public key
+DefaultDependencies=no
+ConditionPathExists=/usr/lib/cube2v0-eu/host-ssh.pub
+Requires=root-.ssh.mount
+After=root-.ssh.mount
+Before=dropbear.service haos-config.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/cube2v0-eu-host-ssh
+
+[Install]
+WantedBy=sysinit.target

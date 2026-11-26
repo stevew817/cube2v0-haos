@@ -1,0 +1,6 @@
+[submodule "futurehome-cube2v0eu-boardsupport"]
+	path = futurehome-cube2v0eu-boardsupport
+	url = git@github.com:RockPaperPencil/futurehome-cube2v0eu-boardsupport.git
+[submodule "operating-system"]
+	path = operating-system
+	url = git@github.com:home-assistant/operating-system.git

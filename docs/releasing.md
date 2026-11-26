@@ -1,0 +1,59 @@
+# Releasing
+
+The official HAOS repo will not release builds for this hardware. Devices follow
+this repo's GitHub releases instead. Supervisor still updates Core, Supervisor,
+and add-ons from the upstream version pointed at by our manifest; only the OS
+version and the RAUC URL are replaced in the images released from this repo.
+
+End users install the first image with the steps in the
+[repository README](../README.md). After that, Home Assistant installs OS
+updates from the channel file on the latest release.
+
+## Signing key
+
+`keys/rauc.cert.pem` is the public certificate baked into the image. The
+matching private key stays out of git:
+
+- Local builds read it from `./key.pem` (gitignored).
+- GitHub Actions reads it from the `RAUC_SIGNING_KEY` secret.
+
+`./build.sh` refuses to generate a new key while the product certificate is
+present. An image signed by a different key cannot install these releases
+until it is flashed again.
+
+## Build and release
+
+Image builds are meant to run after this repo is public, on the free
+`ubuntu-latest` runner (4 cores, 16 GB RAM, about 90 GB free). The same label
+on a private repo is a much smaller machine.
+
+1. Actions → **Build image**. Leave `version_suffix` empty to ship `MAJOR.MINOR`
+   (for example `19.0`). A later rebuild of that same minor uses a suffix such
+   as `1`, which ships `19.0.1`.
+2. Actions → **Release OS**. Pass the build run id. The workflow downloads
+   upstream `stable.json`, `beta.json`, and `dev.json`, sets
+   `hassos.cube2v0-eu` and the OTA URL, and publishes a full release (not a
+   prerelease) tagged with the bundle version.
+
+The release assets are `haos_cube2v0-eu-<version>.raucb`, the matching
+`.img.xz`, and the three channel files. Devices download the channel file from
+the latest release:
+
+```text
+https://github.com/stevew817/cube2v0-haos/releases/latest/download/{channel}.json
+```
+
+The bundle URL is versioned, so an older bundle stays downloadable after a
+newer release becomes latest. Installing the OS update still needs a reboot.
+The data partition is not rewritten.
+
+## Bumping the upstream tree
+
+1. Bump the `operating-system` submodule to the desired tip (clean tree).
+2. Rebuild the Docker image if `operating-system/Dockerfile` / `entry.sh` changed.
+3. Run **Build image**, then **Release OS**. Fix `haos-overlay/` (and any
+   `patches/operating-system/`) for kernel / U-Boot / path drift. The overlaid
+   `haos-supervisor` replaces Supervisor's version URL; if that string moves,
+   the device refuses to start Supervisor until the script is updated.
+
+The local build itself is [Building](building.md).

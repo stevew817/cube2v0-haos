@@ -1,0 +1,26 @@
+services:
+  builder:
+    build: .
+    image: cube2v0-haos:local
+    privileged: true
+    working_dir: /build
+    environment:
+      BUILDER_UID: ${BUILDER_UID:-1000}
+      BUILDER_GID: ${BUILDER_GID:-1000}
+      CUBE2V0_IN_CONTAINER: "1"
+      CACHE_DIR: /cache
+      BR_OUTPUT_MOUNT: /br-output
+      HOST_CA_MOUNT: /host-certs/ca-bundle.crt
+    volumes:
+      - .:/build
+      # Downloads / ccache on the host (OK on virtiofs)
+      - ${CACHE_DIR:-${HOME}/hassos-cache}:/cache
+      # Compile tree on a named volume (required: avoids CMake clock-skew false failures)
+      - cube2v0-haos-br-output:/br-output
+      # Host trust store for corporate MITM CAs. ./build.sh writes the default
+      # path; set HOST_CA_BUNDLE to a PEM file to override. The file must exist.
+      - ${HOST_CA_BUNDLE:-${HOME}/hassos-cache/cube2v0-host-ca-bundle.crt}:/host-certs/ca-bundle.crt:ro
+    command: ["./build.sh"]
+
+volumes:
+  cube2v0-haos-br-output:

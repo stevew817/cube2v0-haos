@@ -1,0 +1,3 @@
+# Power the onboard EFR32MG12, EFR32BG22, and ZGM130S radios.
+# Delete a name to leave that radio off. See docs/hardware.md.
+overlays=rockchip-cube-2v0-eu-efr32mg12-power-on rockchip-cube-2v0-eu-efr32bg22-power-on rockchip-cube-2v0-eu-zgm130s-power-on

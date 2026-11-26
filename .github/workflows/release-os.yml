@@ -1,0 +1,73 @@
+name: Release OS
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Run id of the Build image workflow to publish
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: haos-cube2v0-eu
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts
+
+      - name: Merge upstream channel manifests
+        id: bundle
+        run: |
+          set -euo pipefail
+          raucb="$(find artifacts -type f -name 'haos_cube2v0-eu-*.raucb' | sort)"
+          count="$(printf '%s\n' "${raucb}" | sed '/^$/d' | wc -l | tr -d ' ')"
+          if [ "${count}" -ne 1 ]; then
+            echo "Expected one haos_cube2v0-eu-*.raucb, found ${count}" >&2
+            find artifacts -type f -print >&2
+            exit 1
+          fi
+          base="$(basename "${raucb}" .raucb)"
+          version="${base#haos_cube2v0-eu-}"
+          if [ -z "${version}" ] || [ "${version}" = "${base}" ]; then
+            echo "Could not read the version from ${base}" >&2
+            exit 1
+          fi
+          img="artifacts/haos_cube2v0-eu-${version}.img.xz"
+          if [ ! -f "${img}" ]; then
+            echo "Missing ${img}" >&2
+            find artifacts -type f -print >&2
+            exit 1
+          fi
+          ./scripts/merge-update-channel.sh "${version}" channel
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish release
+        env:
+          VERSION: ${{ steps.bundle.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            echo "Release ${VERSION} already exists" >&2
+            exit 1
+          fi
+          notes="Home Assistant OS ${VERSION} for Cube-2v0-EU. Channel manifests (stable.json, beta.json, dev.json) are upstream version files with hassos.cube2v0-eu and the OTA URL set for this release. Devices read them from the latest release. This is a full release, so GitHub serves /releases/latest/download/."
+          gh release create "${VERSION}" \
+            --title "Cube-2v0-EU ${VERSION}" \
+            --notes "${notes}" \
+            "artifacts/haos_cube2v0-eu-${VERSION}.raucb" \
+            "artifacts/haos_cube2v0-eu-${VERSION}.img.xz" \
+            channel/stable.json \
+            channel/beta.json \
+            channel/dev.json

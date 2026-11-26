@@ -1,0 +1,77 @@
+name: Build image
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_suffix:
+        description: >-
+          HAOS VERSION_SUFFIX for this build. Empty ships MAJOR.MINOR
+          (for example 19.0). A later rebuild of the same minor uses a
+          suffix such as 1 (19.0.1).
+        required: false
+        default: ""
+      clean_build:
+        description: Wipe the Buildroot output volume before building
+        type: boolean
+        default: false
+
+# Public ubuntu-latest is 4 cores, 16 GB RAM, and about 90 GB free.
+# Do not run this while the repo is private: that label is then a 2-core
+# machine with about 14 GB free. The 6 hour cap is the remaining limit.
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Free disk headroom
+        run: |
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache \
+            /usr/share/swift
+          docker image prune --all --force || true
+          df -h
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install signing key
+        env:
+          RAUC_SIGNING_KEY: ${{ secrets.RAUC_SIGNING_KEY }}
+        run: |
+          if [ -z "${RAUC_SIGNING_KEY}" ]; then
+            echo "RAUC_SIGNING_KEY secret is not set" >&2
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "${RAUC_SIGNING_KEY}" > key.pem
+          chmod 600 key.pem
+
+      - name: Build
+        env:
+          VERSION_SUFFIX: ${{ inputs.version_suffix }}
+          CLEAN_BUILD: ${{ inputs.clean_build }}
+        run: |
+          args=()
+          if [ "${CLEAN_BUILD}" = "true" ]; then
+            args+=(--clean-build)
+          fi
+          ./build.sh "${args[@]}" --version-suffix "${VERSION_SUFFIX}"
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f key.pem
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: haos-cube2v0-eu
+          path: |
+            output/*.raucb
+            output/*.img.xz
+          if-no-files-found: error
+          retention-days: 30

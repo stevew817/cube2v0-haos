@@ -1,0 +1,23 @@
+#!/bin/sh
+# Install the public key embedded by ./build.sh --host-ssh-key into the
+# persistent overlay so Dropbear on port 22222 can start. haos-config runs
+# later and may replace or remove that key when it imports a CONFIG drive.
+set -eu
+
+src=/usr/lib/cube2v0-eu/host-ssh.pub
+dest=/root/.ssh/authorized_keys
+
+if [ ! -s "${src}" ]; then
+    exit 0
+fi
+
+# Keep a key that is already present (a previous boot, or an import that
+# landed before this unit). An empty directory is the first-boot case.
+if [ -s "${dest}" ]; then
+    exit 0
+fi
+
+mkdir -p /root/.ssh
+chmod 700 /root/.ssh
+cp -f "${src}" "${dest}"
+chmod 600 "${dest}"

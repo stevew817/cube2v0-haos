@@ -1,0 +1,3 @@
+# Keep context small; sources are bind-mounted at run time.
+*
+!scripts/docker-entry.sh

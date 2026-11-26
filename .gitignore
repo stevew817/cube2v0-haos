@@ -1,0 +1,15 @@
+/output/
+/log/
+/tmp/
+/*backup*/
+/.host-ca-bundle.crt
+*.img
+*.img.xz
+*.raucb
+.DS_Store
+# Never vendor Rockchip DDR/ATF blobs (fetched JIT at build time)
+**/firmware/*.bin
+**/firmware/*.elf
+**/rk3328_ddr_*.bin
+cert.pem
+key.pem
