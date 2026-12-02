@@ -1,4 +1,4 @@
-name: Release OS
+name: Create draft release from build
 
 on:
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
         with:
           name: haos-cube2v0-eu
           run-id: ${{ inputs.build_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ github.token }}
           path: artifacts
 
       - name: Merge upstream channel manifests
@@ -62,10 +62,11 @@ jobs:
             echo "Release ${VERSION} already exists" >&2
             exit 1
           fi
-          notes="Home Assistant OS ${VERSION} for Cube-2v0-EU. Channel manifests (stable.json, beta.json, dev.json) are upstream version files with hassos.cube2v0-eu and the OTA URL set for this release. Devices read them from the latest release. This is a full release, so GitHub serves /releases/latest/download/."
+          notes="Home Assistant OS ${VERSION} for Cube-2v0-EU. Channel manifests (stable.json, beta.json, dev.json) are upstream version files with hassos.cube2v0-eu and the OTA URL set for this release. Devices read them from the latest release. Convert this to a full release set to latest, to ensure Github serves /releases/latest/download/."
           gh release create "${VERSION}" \
             --title "Cube-2v0-EU ${VERSION}" \
             --notes "${notes}" \
+            --draft \
             "artifacts/haos_cube2v0-eu-${VERSION}.raucb" \
             "artifacts/haos_cube2v0-eu-${VERSION}.img.xz" \
             channel/stable.json \
