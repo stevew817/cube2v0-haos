@@ -17,7 +17,7 @@ documented in
 ## Radio connections
 
 - The Zigbee radio is on a CP2102 USB-to-UART bridge. Look for a devicename with
-`CP2102` in `/dev/serial/by-id/`. Uses hardware flow control.
+`CP2102` in `/dev/serial/by-id/`. Is wired for hardware flow control, but the stock firmware doesn't use it.
 - The Z-Wave radio is on UART1 (`/dev/ttyS1`), no flow control.
 - The BLE radio is on UART0 (`/dev/ttyS0`), no flow control.
 
