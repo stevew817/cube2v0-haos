@@ -20,6 +20,12 @@ documented in
 `CP2102` in `/dev/serial/by-id/`. Uses hardware flow control.
 - The Z-Wave radio is on UART1 (`/dev/ttyS1`), no flow control.
 - The BLE radio is on UART0 (`/dev/ttyS0`), no flow control.
+- UART0, UART1 and UART2 run without DMA: the board device tree deletes their
+  `dmas`. With the PL330 doing RX DMA, the 8250/DW driver corrupts received
+  data at each RX FIFO trigger boundary: a few bytes come back as a copy of
+  earlier bytes, and the length stays right. On UART0 at 115200 baud, about a
+  quarter of 134-byte frames were bad. Opening such a port logs
+  `failed to request DMA`, which is expected.
 
 ## Radio DT overlays
 
