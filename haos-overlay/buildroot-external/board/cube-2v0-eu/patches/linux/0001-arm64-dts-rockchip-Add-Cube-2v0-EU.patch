@@ -21,7 +21,7 @@ new file mode 100644
 index 0000000000000..1111111111111
 --- /dev/null
 +++ b/arch/arm64/boot/dts/rockchip/rk3328-futurehome-cube-2v0-eu.dts
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,571 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/* Some of this file, mostly the rk808 section and some regulator definitions
 + * is either borrowed from or based on free and open source works by 
@@ -471,10 +471,20 @@ index 0000000000000..1111111111111
 +};
 +
 +
++// All three UARTs run without DMA. With the PL330 doing RX DMA, the 8250/DW
++// driver corrupts received data at each RX FIFO trigger boundary: a few bytes
++// come back as a copy of earlier bytes, with the length intact. Measured on
++// UART0 at 115200 baud, about a quarter of 134-byte frames were bad, starting
++// exactly at the trigger level (16, 32 or 62 bytes). The radio protocols on
++// these ports (HCI H4 in particular) have no checksum to catch it. PIO costs
++// nothing at these baud rates.
++
 +// The on-board bluetooth chip is connected to UART0
 +&uart0 {
 +	// Only use xfer pins as no RTS/CTS lines are traced out from the SoM
 +	pinctrl-0 = <&uart0_xfer>;
++	/delete-property/ dmas;
++	/delete-property/ dma-names;
 +    status = "okay";
 +};
 +
@@ -482,11 +492,16 @@ index 0000000000000..1111111111111
 +&uart1 {
 +	// Only use xfer pins as no RTS/CTS lines are traced out from the SoM
 +	pinctrl-0 = <&uart1_xfer>;
++	/delete-property/ dmas;
++	/delete-property/ dma-names;
 +    status = "okay";
 +};
 +
-+// UART2 is the debug UART.
++// UART2 is the debug UART. As the kernel console it already runs without DMA
++// ("forbid DMA for kernel console"); this keeps it so if the console moves.
 +&uart2 {
++	/delete-property/ dmas;
++	/delete-property/ dma-names;
 +    status = "okay";
 +};
 +
