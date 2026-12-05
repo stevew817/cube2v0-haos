@@ -1,0 +1,17 @@
+[Unit]
+Description=Detect the radio firmwares and start their host services
+Documentation=file:///usr/sbin/cube2v0-eu-radios
+# The radios are powered by DT overlays at boot; the MG12 is on USB.
+Wants=dev-ttyS0.device dev-ttyS1.device
+After=dev-ttyS0.device dev-ttyS1.device mnt-data.mount systemd-udevd.service
+# Home Assistant lists Bluetooth adapters when it starts.
+Before=haos-supervisor.service bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/cube2v0-eu-radios start
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target
