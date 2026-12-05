@@ -6,7 +6,7 @@ bootloader. Flashing the other two chips comes later.
 
 | Chip | Port | Firmware it can identify |
 |------|------|--------------------------|
-| EFR32BG22 | `/dev/ttyS0` | BGAPI Bluetooth NCP (stock), HCI controller (BlueZ RCP), Gecko bootloader |
+| EFR32BG22 | `/dev/ttyS0` | BGAPI Bluetooth NCP (stock), its BGAPI UART DFU bootloader, HCI controller (BlueZ RCP), Gecko bootloader |
 | EFR32MG12 | CP2102N, `/dev/serial/by-id/*CP210*` | Futurehome Zigbee coordinator (stock) and its bootloader, EZSP NCP (ZHA / Zigbee2MQTT), OpenThread RCP (Spinel), Gecko bootloader |
 | ZGM130S | `/dev/ttyS1` | Z-Wave Serial API (stock), Gecko bootloader. wM-Bus is a placeholder until that firmware exists. |
 
@@ -127,6 +127,42 @@ This takes the same steps as `flash` and then stops, which is useful for
 testing each way in. `--via hatch` skips straight to the escape hatch. The chip
 stays in the bootloader until `flash` writes an image, or until something sends
 it Futurehome command 0x0009.
+
+## EFR32BG22: entering and leaving the DFU bootloader
+
+```bash
+docker run --rm --privileged -v /dev:/dev -v /mnt/data/cube-radio:/w:ro \
+  --entrypoint python3 ghcr.io/home-assistant/aarch64-hassio-supervisor:latest \
+  -u /w/cube_radio.py bootloader efr32bg22
+# ... and back:
+docker run --rm --privileged -v /dev:/dev -v /mnt/data/cube-radio:/w:ro \
+  --entrypoint python3 ghcr.io/home-assistant/aarch64-hassio-supervisor:latest \
+  -u /w/cube_radio.py run efr32bg22
+```
+
+`bootloader` gets into the BGAPI UART DFU bootloader:
+- from the stock BGAPI NCP, with `system_reset(1)`;
+- from a Silicon Labs HCI RCP, with the vendor command `0xFC18`.
+
+`run` sends `dfu_reset(0)`. It fails, leaving the chip in DFU, when the bootloader refuses to start the application. `detect` reports a chip waiting in DFU as `bgapi-dfu`.
+
+`bg22_probe.py` runs the two BG22 experiments that write nothing to flash: a UART break held across nRESET, and a GBL upload without PROG tags. Copy it next to `cube_radio.py` and run it the same way.
+
+`bootloader efr32bg22 --via hatch` holds a UART break (the module's PA06 low) across an nRESET pulse. Only firmware built in `firmware/efr32bg22` honours it; with `--via auto` it is the last resort.
+
+On an image with `cube2v0-eu-radios.service`, an HCI RCP on the BG22 is attached to BlueZ at boot, and `btattach` holds `/dev/ttyS0`. Before `bootloader` or `flash`, run `systemctl stop cube2v0-eu-hci-uart@ttyS0` on the host. Afterwards, run `systemctl restart cube2v0-eu-radios` ([hardware.md](../../docs/hardware.md#radio-services-at-boot)).
+
+### Flashing the EFR32BG22
+
+```bash
+docker run --rm --privileged -v /dev:/dev -v /mnt/data/cube-radio:/w:ro \
+  --entrypoint python3 ghcr.io/home-assistant/aarch64-hassio-supervisor:latest \
+  -u /w/cube_radio.py flash efr32bg22 /w/cube-hci-rcp.gbl
+```
+
+`flash` only takes GBLs made with `gbl.py create --vector-last`: until the last 4-byte tag lands, the reset vector is erased and the chip stays in DFU. The first flash destroys the stock BGAPI NCP for good.
+
+See [`docs/ai/updating-to-bluetooth-HCI.md`](../../docs/ai/updating-to-bluetooth-HCI.md).
 
 ## How a chip is probed
 

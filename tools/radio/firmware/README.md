@@ -9,7 +9,7 @@ its own subfolder, and each firmware project lives one level below that:
 | Chip | Project | Firmware |
 |---|---|---|
 | EFR32MG12 | [`efr32mg12/ezsp-ncp`](efr32mg12/README.md) | EZSP NCP (UART, RTS/CTS) for ZHA / Zigbee2MQTT |
-| EFR32BG22 | | Not yet. HCI RCP for BlueZ is planned. |
+| EFR32BG22 | [`efr32bg22/hci-rcp`](efr32bg22/hci-rcp) | Bluetooth HCI RCP (H4, 115200, no flow control) for BlueZ: `btattach -B /dev/ttyS0 -P h4 -S 115200 -N`. Has the UART-break escape hatch; the controller also enters the bootloader on vendor command `0xFC18`. |
 | ZGM130S | | Not yet. A Z-Wave controller and a wM-Bus receiver are planned. |
 
 ## Building

@@ -27,6 +27,39 @@ documented in
   quarter of 134-byte frames were bad. Opening such a port logs
   `failed to request DMA`, which is expected.
 
+## Radio services at boot
+
+`cube2v0-eu-radios.service` runs before the Supervisor. It finds out which
+firmware each radio runs, and starts the host services that firmware needs.
+Home Assistant lists Bluetooth adapters when it starts, so the adapter has to
+be up by then. The script is `/usr/sbin/cube2v0-eu-radios`.
+
+| Radio | Port | Firmware detected | Host service |
+|---|---|---|---|
+| EFR32BG22 | `/dev/ttyS0` | `hci-rcp` (Bluetooth HCI over H4) | `cube2v0-eu-hci-uart@ttyS0`: `btattach ... -N`, then BlueZ |
+| EFR32BG22 | | `bgapi-ncp`, `gecko-bgapi-dfu` | none |
+| EFR32MG12 | CP2102N (`/dev/serial/by-id/...CP2102N...`) | `ezsp`, `spinel` | none: ZHA, Zigbee2MQTT and the OpenThread Border Router open the port themselves |
+| ZGM130S | `/dev/ttyS1` | `zwave-serialapi` | none: Z-Wave JS opens the port itself |
+
+How it works:
+- Each radio's probes are safe for every firmware that may be on it, and run
+  in the same order as `tools/radio/cube_radio.py`.
+- A port that another process holds is not probed.
+- The results are in `/run/cube2v0-eu/radios`; `cube2v0-eu-radios status`
+  prints them.
+
+To add a firmware, add a probe to that radio's `detect_*` function and an
+`action_<radio>_<firmware>` function that starts its service.
+
+Optional settings go in `/mnt/data/cube2v0-eu/radios.conf`:
+- `RADIOS_SKIP="zgm130s"` never probes the listed radios, for example while
+  working on one.
+- `BG22_HCI_BAUD=115200` sets the baud rate of the HCI RCP.
+
+**Before reflashing a radio,** stop its service so the port is free, for example
+`systemctl stop cube2v0-eu-hci-uart@ttyS0`. Afterwards, run
+`systemctl restart cube2v0-eu-radios`.
+
 ## Radio DT overlays
 
 The image powers the three onboard radios. U-Boot reads `overlays=` from
