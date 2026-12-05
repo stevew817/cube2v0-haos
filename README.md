@@ -107,6 +107,26 @@ to settings -> storage, and tell it to move the data partition onto the drive.
 If you don't do this, then it will be impossible to install Zigbee or Z-Wave
 support since the built-in 8GB eMMC is too small to load extra apps.
 
+### Z-Wave support
 When configuring Z-Wave, tell it the Z-Wave radio is on `/dev/ttyS1`.
 
-When configuring Zigbee, tell it the Zigbee radio is on `/dev/serial/by-id/<some-string-containing-CP2102>. It is required to use hardware flow control to talk to the Zigbee chip.
+### Zigbee support
+The on-board EFR32MG12 radio ships with Futurehome's own Zigbee firmware, which
+ZHA and Zigbee2MQTT can't talk to. Replace it with an EZSP NCP firmware built
+from this repository:
+1. Build the firmware with `tools/radio/firmware/build.sh efr32mg12/ezsp-ncp`.
+2. Flash it with `cube_radio.py flash efr32mg12 cube-ezsp-ncp.gbl`.
+
+The details are in the [radio tools README](tools/radio/README.md). The same
+tool can flash the stock firmware back, assuming you have your own backup to
+extract it from.
+
+Then configure the integration:
+- **ZHA:** radio type EZSP, port
+  `/dev/serial/by-id/<some-string-containing-CP2102N>`, 115200 baud, hardware
+  flow control.
+- **Zigbee2MQTT:** `adapter: ember`, `baudrate: 115200`, `rtscts: true`.
+
+Future work is to compile and ship the replacement firmware and flashing tools
+as part of the HAOS image, such that an initial reflash of the hub puts the
+relevant-for-us firmware on the chip by default.

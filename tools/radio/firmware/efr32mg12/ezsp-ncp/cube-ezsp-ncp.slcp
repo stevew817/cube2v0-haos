@@ -1,0 +1,114 @@
+# EZSP NCP (UART, hardware flow control) for the Futurehome Cube-2v0-EU's
+# EFR32MG12P432F1024IM48. Based on the Gecko SDK 4.4 ncp-uart-hw sample.
+# See docs/ai/updating-to-zigbee-EZSP-NCP.md.
+project_name: cube-ezsp-ncp
+label: Cube-2v0-EU EZSP NCP
+package: Zigbee
+category: Zigbee Application
+quality: experimental
+description: >
+  EZSP NCP over USART0 with RTS/CTS for the Cube-2v0-EU's EFR32MG12,
+  with a boot-time escape hatch into the Futurehome (Gecko 1.7.0) bootloader
+  and the XNCP commands bellows understands.
+
+component:
+  - id: iostream_usart
+    instance:
+      - vcom
+  - id: iostream_vuart
+  - id: token_manager
+  - id: zigbee_pro_stack
+  - id: zigbee_source_route
+  - id: zigbee_gp
+  - id: zigbee_r22_support
+  - id: zigbee_security_link_keys
+  - id: zigbee_zll
+  - id: zigbee_app_framework_common
+  - id: zigbee_ncp_uart_hardware
+  - id: zigbee_debug_print
+  - id: zigbee_xncp
+  - id: legacy_hal_wdog
+  - id: bootloader_interface
+  - id: sleeptimer
+  - id: emlib_gpio
+
+configuration:
+  - name: SL_BOARD_ENABLE_VCOM
+    value: 1
+  - name: SL_IOSTREAM_USART_VCOM_BAUDRATE
+    value: 115200
+  - name: SL_IOSTREAM_USART_VCOM_FLOW_CONTROL_TYPE
+    value: usartHwFlowControlCtsAndRts
+  # The SDK's 32 bytes overflowed during Zigbee2MQTT OTA updates on Nabu Casa's
+  # sticks, despite flow control; they went to 128, later 512.
+  - name: SL_IOSTREAM_USART_VCOM_RX_BUFFER_SIZE
+    value: 512
+  # The SDK ships the watchdog disabled. The Zigbee tick pets it on every pass
+  # of the main loop, so it only fires if the NCP hangs (2 s), and resets it.
+  - name: SL_LEGACY_HAL_DISABLE_WATCHDOG
+    value: 0
+  # The board's 38.4 MHz crystal. CTUNE comes from the MFG_CTUNE token at
+  # 0x0FE00100 (0x014C on the unit that was read); this is only the fallback.
+  - name: SL_DEVICE_INIT_HFXO_FREQ
+    value: 38400000
+  - name: SL_DEVICE_INIT_HFXO_CTUNE
+    value: 332
+  # The stock firmware runs the DC-DC in low-noise mode (EMU_PWRCFG = DCDCTODVDD).
+  - name: SL_DEVICE_INIT_DCDC_ENABLE
+    value: 1
+  - name: SL_RAIL_UTIL_PTI_MODE
+    value: RAIL_PTI_MODE_DISABLED
+  - name: SL_CLI_MAX_INPUT_ARGUMENTS
+    value: 16
+  # Stack table sizes. In EmberZNet 7.4 these are fixed at build time: an
+  # EZSP setConfigurationValue from the host (bellows asks for more) fails with
+  # OUT_OF_MEMORY or INVALID_VALUE. Values follow Nabu Casa's Gecko SDK 4.4.6
+  # NCP builds; the MG12 has 256 KB of RAM, four times their EFR32MG21.
+  # Route and multicast table sizes have no config header; they are set under
+  # `define` below.
+  - name: EMBER_BINDING_TABLE_SIZE
+    value: 32
+  - name: EMBER_MAX_END_DEVICE_CHILDREN   # also the child table size
+    value: 32
+  - name: EMBER_PACKET_BUFFER_COUNT
+    value: 255
+  - name: EMBER_KEY_TABLE_SIZE
+    value: 12
+  - name: EMBER_SOURCE_ROUTE_TABLE_SIZE
+    value: 200
+  - name: EMBER_APS_UNICAST_MESSAGE_COUNT
+    value: 32
+  - name: EMBER_BROADCAST_TABLE_SIZE
+    value: 64
+  - name: EMBER_ADDRESS_TABLE_SIZE
+    value: 32
+  - name: EMBER_NEIGHBOR_TABLE_SIZE   # 16 or 26 only
+    value: 26
+  - name: SL_CLI_EXAMPLE_IOSTREAM_HANDLE
+    value: sl_iostream_vuart_handle
+  - name: NVM3_DEFAULT_NVM_SIZE
+    value: 36864
+  - name: SL_PSA_ITS_SUPPORT_V1_DRIVER
+    value: 0
+  - name: SL_PSA_ITS_SUPPORT_V2_DRIVER
+    value: 0
+  - name: SL_PSA_ITS_SUPPORT_V3_DRIVER
+    value: 1
+
+source:
+  - path: main.c
+  - path: app.c
+  - path: cube_escape_hatch.c
+  - path: cube_xncp.c
+include:
+  - path: .
+    file_list:
+      - path: cube_escape_hatch.h
+
+define:
+  - name: EMBER_CUSTOM_MAC_FILTER_TABLE_SIZE
+    value: 15
+  - name: EMBER_ROUTE_TABLE_SIZE
+    value: 250
+  - name: EMBER_MULTICAST_TABLE_SIZE
+    value: 26

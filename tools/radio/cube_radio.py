@@ -1,0 +1,1430 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Identify and reflash the firmware on the Cube-2v0-EU's three radio chips.
+
+    cube_radio.py detect [--radio efr32bg22|efr32mg12|zgm130s] [--json] [-v]
+    cube_radio.py flash efr32mg12 IMAGE.gbl [--yes] [-v]
+    cube_radio.py bootloader efr32mg12 [--via auto|hatch] [-v]
+
+Each chip is probed with the protocols it could plausibly be speaking, one at a
+time, stopping at the first that answers:
+
+    EFR32BG22  /dev/ttyS0         BGAPI (stock), HCI (BlueZ RCP), Gecko bootloader
+    EFR32MG12  CP2102N by-id path Futurehome proprietary (stock), EZSP/ASH,
+                                  Spinel/HDLC (OpenThread RCP), Gecko bootloader
+    ZGM130S    /dev/ttyS1         Z-Wave Serial API (stock), wM-Bus (TODO),
+                                  Gecko bootloader
+
+The protocol details for the stock firmware are in docs/ai/original-radio-fw.md.
+
+Standard library only: the HAOS host has no Python, so this runs inside a
+container that can see the serial devices (see tools/radio/README.md). Stop
+whatever integration owns a port (ZHA, Zigbee2MQTT, Z-Wave JS, ...) first.
+
+AI-assisted: written with Claude Code.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import fcntl
+import glob
+import json
+import os
+import re
+import select
+import struct
+import sys
+import termios
+import time
+from typing import Callable, Optional
+
+VERBOSE = False
+
+
+def log(msg: str) -> None:
+    if VERBOSE:
+        print(msg, file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
+# Serial transport
+# --------------------------------------------------------------------------
+
+_BAUD = {
+    57600: termios.B57600,
+    115200: termios.B115200,
+    230400: termios.B230400,
+    460800: termios.B460800,
+}
+
+
+class SerialPort:
+    """Raw 8N1 port with no kernel flow control, plus a receive buffer.
+
+    CRTSCTS must stay off: the CP2102's CTS never reads as set, and with
+    CRTSCTS on the CP2102N holds every byte back. `rts=True` also asserts RTS
+    explicitly. The stock EFR32MG12 firmware ignores it, but firmware that
+    does use flow control would need it (docs/ai/original-radio-fw.md).
+    """
+
+    def __init__(self, path: str, baud: int, rts: bool = False):
+        self.path = path
+        self.name = os.path.basename(path)
+        self.buf = bytearray()
+        self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            try:
+                fcntl.ioctl(self.fd, termios.TIOCEXCL)
+            except OSError:
+                pass
+            attrs = termios.tcgetattr(self.fd)
+            attrs[0] = 0  # iflag: no IXON/ICRNL/...
+            attrs[1] = 0  # oflag: no OPOST
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[3] = 0  # lflag: no ICANON/ECHO/ISIG
+            attrs[4] = attrs[5] = _BAUD[baud]
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+            if rts:
+                self._modem_bits(termios.TIOCMBIS, termios.TIOCM_RTS)
+            self.flush_input()
+        except Exception:
+            os.close(self.fd)
+            raise
+        log(f"open {path} @ {baud}{' RTS' if rts else ''}")
+
+    def _modem_bits(self, op: int, bits: int) -> None:
+        try:
+            fcntl.ioctl(self.fd, op, struct.pack("I", bits))
+        except OSError:
+            pass  # a pty (tests) has no modem lines
+
+    def close(self) -> None:
+        # The exclusive flag outlives this fd while anyone else has the tty
+        # open, which would make the next probe's open fail with EBUSY.
+        try:
+            fcntl.ioctl(self.fd, termios.TIOCNXCL)
+        except OSError:
+            pass
+        os.close(self.fd)
+
+    def __enter__(self) -> "SerialPort":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def flush_input(self) -> None:
+        try:
+            termios.tcflush(self.fd, termios.TCIFLUSH)
+        except termios.error:
+            pass
+        self.buf.clear()
+
+    def write(self, data: bytes) -> None:
+        log(f"  {self.name} TX {data.hex(' ')}")
+        view = memoryview(data)
+        while view:
+            try:
+                n = os.write(self.fd, view)
+                view = view[n:]
+            except BlockingIOError:
+                select.select([], [self.fd], [], 0.1)
+        try:
+            termios.tcdrain(self.fd)
+        except termios.error:
+            pass
+
+    def fill(self, deadline: float) -> bool:
+        """Append whatever arrives before `deadline`. False on timeout."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        r, _, _ = select.select([self.fd], [], [], remaining)
+        if not r:
+            return False
+        try:
+            data = os.read(self.fd, 4096)
+        except BlockingIOError:
+            return True
+        if data:
+            log(f"  {self.name} RX {data.hex(' ')}")
+            self.buf += data
+        return True
+
+    def take(self, n: int) -> bytes:
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+
+# --------------------------------------------------------------------------
+# Result types
+# --------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Detection:
+    protocol: str  # short machine id: bgapi, hci, ezsp, spinel, zwave, ...
+    firmware: str  # human description of what is running
+    version: Optional[str] = None
+    details: dict = dataclasses.field(default_factory=dict)
+    baud: Optional[int] = None
+    stock: bool = False  # matches the firmware the hub shipped with
+
+
+@dataclasses.dataclass
+class ProbeContext:
+    allow_reset: bool = True
+
+
+@dataclasses.dataclass
+class Probe:
+    name: str
+    bauds: list
+    fn: Callable[[SerialPort, ProbeContext], Optional[Detection]]
+
+
+# --------------------------------------------------------------------------
+# Checksums and framing helpers
+# --------------------------------------------------------------------------
+
+
+def crc16_ccitt(data: bytes, crc: int = 0xFFFF) -> int:
+    """CRC-16/CCITT-FALSE, as used by ASH."""
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) if crc & 0x8000 else (crc << 1)
+            crc &= 0xFFFF
+    return crc
+
+
+def crc16_x25(data: bytes) -> int:
+    """RFC 1662 FCS-16, as used by Spinel's HDLC-lite framing."""
+    fcs = 0xFFFF
+    for b in data:
+        fcs ^= b
+        for _ in range(8):
+            fcs = (fcs >> 1) ^ 0x8408 if fcs & 1 else fcs >> 1
+    return fcs ^ 0xFFFF
+
+
+def stuff(data: bytes, reserved: frozenset) -> bytes:
+    out = bytearray()
+    for b in data:
+        if b in reserved:
+            out += bytes([0x7D, b ^ 0x20])
+        else:
+            out.append(b)
+    return bytes(out)
+
+
+def unstuff(data: bytes) -> bytes:
+    out = bytearray()
+    esc = False
+    for b in data:
+        if esc:
+            out.append(b ^ 0x20)
+            esc = False
+        elif b == 0x7D:
+            esc = True
+        else:
+            out.append(b)
+    return bytes(out)
+
+
+# --------------------------------------------------------------------------
+# BGAPI (Silicon Labs Bluetooth NCP) -- stock EFR32BG22 firmware
+# --------------------------------------------------------------------------
+
+BGAPI_CLASS_SYSTEM = 0x01
+
+
+def bgapi_cmd(cls: int, cid: int, payload: bytes = b"") -> bytes:
+    n = len(payload)
+    return bytes([0x20 | ((n >> 8) & 0x07), n & 0xFF, cls, cid]) + payload
+
+
+def bgapi_read(port: SerialPort, deadline: float):
+    """Next BGAPI message as (is_event, class, id, payload), or None."""
+    while True:
+        # Resync: a Bluetooth-technology header has bits 6..3 == 0b0100.
+        while port.buf and (port.buf[0] & 0x78) != 0x20:
+            del port.buf[0]
+        if len(port.buf) >= 4:
+            length = ((port.buf[0] & 0x07) << 8) | port.buf[1]
+            if len(port.buf) >= 4 + length:
+                hdr = port.take(4)
+                payload = port.take(length)
+                return bool(hdr[0] & 0x80), hdr[2], hdr[3], payload
+        if not port.fill(deadline):
+            return None
+
+
+def bgapi_wait(port, is_event, cls, cid, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        msg = bgapi_read(port, deadline)
+        if msg is None:
+            return None
+        if msg[0] == is_event and msg[1] == cls and msg[2] == cid:
+            return msg[3]
+
+
+def _bgapi_parse_version(p: bytes) -> dict:
+    major, minor, patch, build, bootloader = struct.unpack_from("<HHHHI", p)
+    info = {
+        "stack_version": f"{major}.{minor}.{patch}",
+        "build": build,
+        "bootloader": f"{bootloader >> 24}.{(bootloader >> 16) & 0xFF}.{bootloader & 0xFFFF}",
+    }
+    if len(p) >= 18:  # boot event: + uint16 hw, uint32 hash
+        hw, h = struct.unpack_from("<HI", p, 12)
+        info["hardware"] = f"0x{hw:04x}"
+        info["hash"] = f"0x{h:08x}"
+    elif len(p) >= 16:  # system_get_version: + uint32 hash
+        info["hash"] = f"0x{struct.unpack_from('<I', p, 12)[0]:08x}"
+    return info
+
+
+def _bdaddr(le_bytes: bytes) -> str:
+    return ":".join(f"{b:02X}" for b in reversed(le_bytes[:6]))
+
+
+def probe_bgapi(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]:
+    port.write(bgapi_cmd(BGAPI_CLASS_SYSTEM, 0x00))  # system_hello
+    rsp = bgapi_wait(port, False, BGAPI_CLASS_SYSTEM, 0x00, 0.5)
+    if rsp is None:
+        return None
+    det = Detection("bgapi", "Bluetooth NCP (BGAPI)")
+
+    # BGAPI 3.x (Gecko SDK 3+): system_get_version is 0x1b. 2.x answers 0x0183.
+    port.write(bgapi_cmd(BGAPI_CLASS_SYSTEM, 0x1B))
+    rsp = bgapi_wait(port, False, BGAPI_CLASS_SYSTEM, 0x1B, 0.5)
+    if rsp and len(rsp) >= 16 and struct.unpack_from("<H", rsp)[0] == 0:
+        det.details.update(_bgapi_parse_version(rsp[2:]))
+        port.write(bgapi_cmd(BGAPI_CLASS_SYSTEM, 0x15))  # get_identity_address
+        rsp = bgapi_wait(port, False, BGAPI_CLASS_SYSTEM, 0x15, 0.5)
+        if rsp and len(rsp) >= 8 and struct.unpack_from("<H", rsp)[0] == 0:
+            det.details["address"] = _bdaddr(rsp[2:8])
+    else:
+        # BGAPI 2.x only reports its version in the system_boot event.
+        port.write(bgapi_cmd(BGAPI_CLASS_SYSTEM, 0x03))  # get_bt_address
+        rsp = bgapi_wait(port, False, BGAPI_CLASS_SYSTEM, 0x03, 0.5)
+        if rsp and len(rsp) >= 6:
+            det.details["address"] = _bdaddr(rsp[:6])
+        if ctx.allow_reset:
+            port.write(bgapi_cmd(BGAPI_CLASS_SYSTEM, 0x01, b"\x00"))  # reset
+            boot = bgapi_wait(port, True, BGAPI_CLASS_SYSTEM, 0x00, 3.0)
+            if boot and len(boot) >= 12:
+                det.details.update(_bgapi_parse_version(boot))
+        else:
+            det.details["note"] = "BGAPI 2.x: version is only in the boot event; run without --no-reset"
+
+    if "stack_version" in det.details:
+        det.version = f"{det.details['stack_version']} build {det.details['build']}"
+    det.stock = det.version == "2.13.9 build 405"
+    return det
+
+
+# --------------------------------------------------------------------------
+# HCI over H4 (what BlueZ wants from a Bluetooth RCP)
+# --------------------------------------------------------------------------
+
+HCI_VERSIONS = {6: "4.0", 7: "4.1", 8: "4.2", 9: "5.0", 10: "5.1", 11: "5.2",
+                12: "5.3", 13: "5.4", 14: "6.0", 15: "6.1"}
+HCI_MANUFACTURERS = {0x02FF: "Silicon Labs"}
+
+
+def hci_cmd(opcode: int, params: bytes = b"") -> bytes:
+    return struct.pack("<BHB", 0x01, opcode, len(params)) + params
+
+
+def hci_wait_complete(port: SerialPort, opcode: int, timeout: float) -> Optional[bytes]:
+    """Return the return parameters (status first) of the Command Complete
+    event for `opcode`."""
+    deadline = time.monotonic() + timeout
+    while True:
+        while port.buf and port.buf[0] != 0x04:
+            del port.buf[0]
+        if len(port.buf) >= 3 and len(port.buf) >= 3 + port.buf[2]:
+            evt = port.take(3 + port.buf[2])
+            if evt[1] == 0x0E and len(evt) >= 6 and struct.unpack_from("<H", evt, 4)[0] == opcode:
+                return evt[6:]
+            continue
+        if not port.fill(deadline):
+            return None
+
+
+def probe_hci(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]:
+    port.write(hci_cmd(0x1001))  # Read_Local_Version_Information
+    rsp = hci_wait_complete(port, 0x1001, 0.5)
+    if rsp is None or len(rsp) < 9 or rsp[0] != 0:
+        return None
+    hci_ver, hci_rev, lmp_ver, manuf, lmp_sub = struct.unpack_from("<BHBHH", rsp, 1)
+    det = Detection("hci", "Bluetooth HCI controller (RCP)")
+    det.details = {
+        "hci_version": f"{HCI_VERSIONS.get(hci_ver, '?')} (0x{hci_ver:02x})",
+        "hci_revision": f"0x{hci_rev:04x}",
+        "lmp_subversion": f"0x{lmp_sub:04x}",
+        "manufacturer": HCI_MANUFACTURERS.get(manuf, f"0x{manuf:04x}"),
+    }
+    det.version = f"HCI {HCI_VERSIONS.get(hci_ver, hex(hci_ver))} rev 0x{hci_rev:04x}"
+    port.write(hci_cmd(0x1009))  # Read_BD_ADDR
+    rsp = hci_wait_complete(port, 0x1009, 0.5)
+    if rsp and len(rsp) >= 7 and rsp[0] == 0:
+        det.details["address"] = _bdaddr(rsp[1:7])
+    return det
+
+
+# --------------------------------------------------------------------------
+# Futurehome proprietary Zigbee coordinator protocol -- stock EFR32MG12
+# --------------------------------------------------------------------------
+
+
+FH_PING_BOOTLOADER = 0x98  # ping status while the bootloader is running
+
+
+def fh_frame(sig: int, payload: bytes = b"") -> bytes:
+    body = bytes([0xAA, len(payload), 0x20 | ((sig >> 8) & 0x1F), sig & 0xFF]) + payload
+    return body + bytes([(-sum(body)) & 0xFF])
+
+
+def fh_read(port: SerialPort, deadline: float):
+    """Next frame as (kind, signature, payload), or None."""
+    while True:
+        while port.buf and port.buf[0] != 0xAA:
+            del port.buf[0]
+        if len(port.buf) >= 5 and len(port.buf) >= 5 + port.buf[1]:
+            n = 5 + port.buf[1]
+            if sum(port.buf[:n]) & 0xFF == 0:
+                f = port.take(n)
+                return f[2] & 0xE0, ((f[2] & 0x1F) << 8) | f[3], f[4:-1]
+            del port.buf[0]  # bad checksum: resync on the next 0xAA
+            continue
+        if not port.fill(deadline):
+            return None
+
+
+def fh_request(port: SerialPort, sig: int, timeout: float = 1.0) -> Optional[bytes]:
+    port.write(fh_frame(sig))
+    deadline = time.monotonic() + timeout
+    while True:
+        f = fh_read(port, deadline)
+        if f is None:
+            return None
+        if f[0] == 0x40 and f[1] == sig:
+            return f[2]
+
+
+def probe_futurehome(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]:
+    ping = fh_request(port, 0x0000)
+    if ping is None:
+        return None
+    if ping[:1] == bytes([FH_PING_BOOTLOADER]):
+        # Entered with "SoC Booloader start"; leave with "SoC Main start"
+        # (0x0009). It does not answer the version request.
+        return Detection("futurehome-bootloader", "Futurehome bootloader (DFU mode)",
+                         details={"ping_status": f"0x{ping[0]:02x}"}, stock=True)
+    det = Detection("futurehome", "Futurehome Zigbee coordinator (proprietary)")
+    det.details["ping_status"] = f"0x{ping[0]:02x}" if ping else "empty"
+    ver = fh_request(port, 0x0002)
+    if ver and len(ver) >= 6:
+        det.version = f"{ver[3]}.{ver[4]}.{ver[5]}"
+        det.details["version_payload"] = ver.hex(" ")
+    det.stock = True
+    return det
+
+
+# --------------------------------------------------------------------------
+# EZSP over ASH (Silicon Labs Zigbee NCP: ZHA, Zigbee2MQTT ember driver)
+# --------------------------------------------------------------------------
+
+ASH_FLAG = 0x7E
+ASH_RESERVED = frozenset({0x7E, 0x7D, 0x11, 0x13, 0x18, 0x1A})
+EZSP_STACK_TYPES = {2: "mesh"}
+
+
+def ash_randomize(data: bytes) -> bytes:
+    out = bytearray()
+    rand = 0x42
+    for b in data:
+        out.append(b ^ rand)
+        rand = (rand >> 1) ^ 0xB8 if rand & 1 else rand >> 1
+    return bytes(out)
+
+
+def ash_frame(control: int, data: bytes = b"") -> bytes:
+    body = bytes([control]) + data
+    return stuff(body + struct.pack(">H", crc16_ccitt(body)), ASH_RESERVED) + bytes([ASH_FLAG])
+
+
+def ash_read(port: SerialPort, deadline: float) -> Optional[bytes]:
+    """Next CRC-valid ASH frame (control + data, unstuffed), or None."""
+    while True:
+        try:
+            end = port.buf.index(ASH_FLAG)
+        except ValueError:
+            if not port.fill(deadline):
+                return None
+            continue
+        raw = port.take(end + 1)[:-1]
+        if 0x1A in raw:  # Cancel: drop everything before it
+            raw = raw[raw.rindex(0x1A) + 1:]
+        frame = unstuff(raw)
+        if len(frame) >= 3 and crc16_ccitt(frame[:-2]) == struct.unpack(">H", frame[-2:])[0]:
+            return frame[:-2]
+
+
+class Ash:
+    def __init__(self, port: SerialPort):
+        self.port = port
+        self.tx_seq = 0
+        self.rx_seq = 0  # next frame number expected from the NCP
+
+    def reset(self, timeout: float = 2.5) -> Optional[bytes]:
+        self.port.write(bytes([0x1A]) + ash_frame(0xC0))  # cancel + RST
+        deadline = time.monotonic() + timeout
+        while True:
+            f = ash_read(self.port, deadline)
+            if f is None:
+                return None
+            if f[0] == 0xC1 and len(f) >= 3:  # RSTACK: version, reset code
+                return f[1:]
+
+    def exchange(self, ezsp: bytes, timeout: float = 1.5) -> Optional[bytes]:
+        ctrl = (self.tx_seq << 4) | self.rx_seq
+        self.tx_seq = (self.tx_seq + 1) & 7
+        self.port.write(ash_frame(ctrl, ash_randomize(ezsp)))
+        deadline = time.monotonic() + timeout
+        while True:
+            f = ash_read(self.port, deadline)
+            if f is None:
+                return None
+            if f[0] & 0x80 == 0:  # DATA
+                self.rx_seq = ((f[0] >> 4) + 1) & 7
+                self.port.write(ash_frame(0x80 | self.rx_seq))  # ACK
+                return ash_randomize(f[1:])
+
+
+class Ezsp:
+    """EZSP commands over ASH. Call start() and handshake() first: an NCP
+    answers nothing but the version command until it has seen one."""
+
+    def __init__(self, port: SerialPort):
+        self.ash = Ash(port)
+        self.seq = 0
+        self.proto = 0
+
+    def start(self) -> Optional[bytes]:
+        """ASH reset; RSTACK's version and reset code, or None."""
+        return self.ash.reset()
+
+    def _send(self, frame: bytes, timeout: float) -> Optional[bytes]:
+        self.seq = (self.seq + 1) & 0xFF
+        return self.ash.exchange(bytes([self.seq]) + frame, timeout)
+
+    def handshake(self) -> Optional[tuple]:
+        """(protocol version, stack type, stack version), or None.
+
+        The legacy-format version command is understood by every NCP; it
+        answers with its own protocol version, which then selects the format.
+        """
+        rsp = self._send(bytes([0x00, 0x00, 0x04]), 1.5)
+        if rsp is None or len(rsp) < 7:
+            return None
+        self.proto = rsp[3]
+        result = (rsp[3], rsp[4], struct.unpack_from("<H", rsp, 5)[0])
+        if self.proto >= 8:
+            self.command(0x0000, bytes([self.proto]))  # version again, new format
+        return result
+
+    def command(self, frame_id: int, params: bytes = b"",
+                timeout: float = 1.5) -> Optional[bytes]:
+        """Send one command; the response's parameters, or None."""
+        if self.proto >= 8:
+            rsp = self._send(bytes([0x00, 0x01]) + struct.pack("<H", frame_id) + params, timeout)
+            return rsp[5:] if rsp and len(rsp) >= 5 else None
+        rsp = self._send(bytes([0x00, frame_id]) + params, timeout)
+        return rsp[3:] if rsp and len(rsp) >= 3 else None
+
+
+EZSP_GET_VALUE = 0x00AA
+EZSP_VALUE_VERSION_INFO = 0x11
+EZSP_LAUNCH_STANDALONE_BOOTLOADER = 0x008F
+# Gecko SDK 4.4's NCP answers success to mode 0 but only launches the
+# bootloader for a nonzero mode (docs/ai/updating-to-zigbee-EZSP-NCP.md).
+EZSP_BOOTLOADER_MODE = 0x01
+
+
+def probe_ezsp(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]:
+    ezsp = Ezsp(port)
+    rstack = ezsp.start()
+    if rstack is None:
+        return None
+    det = Detection("ezsp", "Zigbee NCP (EZSP over ASH)")
+    det.details["ash_version"] = rstack[0]
+    det.details["reset_code"] = f"0x{rstack[1]:02x}"
+
+    hs = ezsp.handshake()
+    if hs is None:
+        det.details["note"] = "RSTACK only; no answer to EZSP version"
+        return det
+    proto, stack_type, stack_ver = hs
+    det.details["ezsp_protocol"] = proto
+    det.details["stack_type"] = EZSP_STACK_TYPES.get(stack_type, stack_type)
+    det.version = ".".join(str((stack_ver >> s) & 0xF) for s in (12, 8, 4, 0))
+
+    value = ezsp.command(EZSP_GET_VALUE, bytes([EZSP_VALUE_VERSION_INFO]))
+    if value and value[0] == 0 and len(value) >= 2 + 7:
+        build, major, minor, patch, special, vtype = struct.unpack_from("<HBBBBB", value, 2)
+        det.version = f"{major}.{minor}.{patch}.{special} build {build}"
+    return det
+
+
+# --------------------------------------------------------------------------
+# Spinel over HDLC-lite (OpenThread RCP, for an OTBR / Matter border router)
+# --------------------------------------------------------------------------
+
+HDLC_RESERVED = frozenset({0x7E, 0x7D, 0x11, 0x13, 0xF8})
+SPINEL_CMD_PROP_VALUE_GET = 0x02
+SPINEL_CMD_PROP_VALUE_IS = 0x06
+SPINEL_PROP_PROTOCOL_VERSION = 0x01
+SPINEL_PROP_NCP_VERSION = 0x02
+
+
+def hdlc_frame(payload: bytes) -> bytes:
+    fcs = crc16_x25(payload)
+    return bytes([0x7E]) + stuff(payload + struct.pack("<H", fcs), HDLC_RESERVED) + bytes([0x7E])
+
+
+def hdlc_read(port: SerialPort, deadline: float) -> Optional[bytes]:
+    while True:
+        while port.buf[:1] == b"\x7e":  # leading/inter-frame flags
+            del port.buf[0]
+        try:
+            end = port.buf.index(0x7E)
+        except ValueError:
+            if not port.fill(deadline):
+                return None
+            continue
+        frame = unstuff(port.take(end + 1)[:-1])
+        if len(frame) >= 3 and crc16_x25(frame[:-2]) == struct.unpack("<H", frame[-2:])[0]:
+            return frame[:-2]
+
+
+def spinel_get(port: SerialPort, prop: int, tid: int, timeout: float = 0.6) -> Optional[bytes]:
+    hdr = 0x80 | tid
+    port.write(hdlc_frame(bytes([hdr, SPINEL_CMD_PROP_VALUE_GET, prop])))
+    deadline = time.monotonic() + timeout
+    while True:
+        f = hdlc_read(port, deadline)
+        if f is None:
+            return None
+        if len(f) >= 3 and f[0] == hdr and f[1] == SPINEL_CMD_PROP_VALUE_IS and f[2] == prop:
+            return f[3:]
+
+
+def probe_spinel(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]:
+    ver = spinel_get(port, SPINEL_PROP_NCP_VERSION, 1)
+    if ver is None:
+        return None
+    ncp = ver.split(b"\x00", 1)[0].decode(errors="replace")
+    det = Detection("spinel", "OpenThread RCP (Spinel)", version=ncp)
+    proto = spinel_get(port, SPINEL_PROP_PROTOCOL_VERSION, 2)
+    if proto and len(proto) >= 2:
+        det.details["spinel_protocol"] = f"{proto[0]}.{proto[1]}"
+    return det
+
+
+# --------------------------------------------------------------------------
+# Z-Wave Serial API -- stock ZGM130S firmware
+# --------------------------------------------------------------------------
+
+ZW_SOF, ZW_ACK, ZW_NAK, ZW_CAN = 0x01, 0x06, 0x15, 0x18
+ZW_LIBRARY_TYPES = {
+    1: "static controller", 2: "controller", 3: "enhanced end node", 4: "end node",
+    5: "installer", 6: "routing end node", 7: "bridge controller", 8: "device under test",
+}
+
+
+def zw_frame(func: int, params: bytes = b"") -> bytes:
+    body = bytes([len(params) + 3, 0x00, func]) + params
+    csum = 0xFF
+    for b in body:
+        csum ^= b
+    return bytes([ZW_SOF]) + body + bytes([csum])
+
+
+def zw_request(port: SerialPort, func: int, timeout: float = 1.6) -> Optional[bytes]:
+    """Send a request, ACK the response, and return its parameters."""
+    for _attempt in range(3):
+        port.write(zw_frame(func))
+        deadline = time.monotonic() + timeout
+        can = False
+        while True:
+            while port.buf and port.buf[0] in (ZW_ACK, ZW_NAK):
+                del port.buf[0]
+            if port.buf[:1] == bytes([ZW_CAN]):
+                # The module is itself waiting for an ACK. Its retransmission
+                # follows; take and ACK it below, then send ours again.
+                del port.buf[0]
+                can = True
+                deadline = time.monotonic() + 0.5
+            while port.buf and port.buf[0] not in (ZW_SOF, ZW_CAN):
+                del port.buf[0]
+            if len(port.buf) >= 2 and port.buf[0] == ZW_SOF and len(port.buf) >= 2 + port.buf[1]:
+                f = port.take(2 + port.buf[1])
+                csum = 0xFF
+                for b in f[1:-1]:
+                    csum ^= b
+                if csum != f[-1]:
+                    port.write(bytes([ZW_NAK]))
+                    continue
+                port.write(bytes([ZW_ACK]))
+                if not can and f[2] == 0x01 and f[3] == func:  # RES for our function
+                    return f[4:-1]
+                continue  # unsolicited REQ, e.g. SERIAL_API_STARTED or a node report
+            if not port.fill(deadline):
+                if can:
+                    break  # retry
+                return None
+    return None
+
+
+def probe_zwave(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]:
+    # An ACK settles a frame the module is still waiting to have acknowledged
+    # (e.g. SERIAL_API_STARTED after a reboot); with nothing pending it is
+    # ignored. Flushing instead would leave the module answering CAN.
+    port.write(bytes([ZW_ACK]))
+    rsp = zw_request(port, 0x15)  # GET_VERSION
+    if rsp is None:
+        return None
+    text, _, rest = rsp.partition(b"\x00")
+    det = Detection("zwave", "Z-Wave Serial API", version=text.decode(errors="replace"))
+    if rest:
+        det.details["library"] = ZW_LIBRARY_TYPES.get(rest[0], f"0x{rest[0]:02x}")
+
+    rsp = zw_request(port, 0x09)  # GET_PROTOCOL_VERSION
+    if rsp and len(rsp) >= 4:
+        det.details["protocol_version"] = f"{rsp[1]}.{rsp[2]}.{rsp[3]}"
+        det.details["protocol_type"] = f"0x{rsp[0]:02x}"
+        if len(rsp) >= 6:
+            det.details["app_framework_build"] = struct.unpack_from(">H", rsp, 4)[0]
+
+    rsp = zw_request(port, 0x07)  # GET_SERIAL_API_CAPABILITIES
+    if rsp and len(rsp) >= 8:
+        det.details["serial_api"] = f"{rsp[0]}.{rsp[1]}"
+        mfr, ptype, pid = struct.unpack_from(">HHH", rsp, 2)
+        det.details["manufacturer_id"] = f"0x{mfr:04x}"
+        det.details["product_type"] = f"0x{ptype:04x}"
+        det.details["product_id"] = f"0x{pid:04x}"
+
+    det.stock = det.version == "Z-Wave 7.11" and det.details.get("manufacturer_id") == "0x0000"
+    return det
+
+
+# --------------------------------------------------------------------------
+# Wireless M-Bus receiver (custom firmware for wmbusmeters) -- placeholder
+# --------------------------------------------------------------------------
+
+
+def probe_wmbus(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]:
+    # TODO: fill in once the custom ZGM130S wM-Bus firmware picks its host
+    # protocol (e.g. one of the dongle protocols wmbusmeters already speaks).
+    return None
+
+
+# --------------------------------------------------------------------------
+# Gecko bootloader (UART XMODEM menu) -- a chip with no valid application
+# --------------------------------------------------------------------------
+
+GECKO_BL_RE = re.compile(rb"Gecko Bootloader v?(\d+\.\d+\.\d+)")
+
+
+def probe_gecko_bootloader(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]:
+    port.write(b"\r\n")  # the menu is reprinted on newline
+    deadline = time.monotonic() + 1.0
+    while port.fill(deadline):
+        m = GECKO_BL_RE.search(port.buf)
+        if m and b"BL >" in port.buf[m.end():]:
+            break
+    m = GECKO_BL_RE.search(port.buf)
+    if not m:
+        return None
+    return Detection("gecko-bootloader", "Gecko bootloader menu (no application running)",
+                     version=m.group(1).decode())
+
+
+# --------------------------------------------------------------------------
+# Board description
+# --------------------------------------------------------------------------
+
+
+def find_cp2102() -> Optional[str]:
+    """The EFR32MG12's CP2102N. ttyUSB numbering swaps across boots and the
+    CH340 next to it is the CFG UART, so go by id."""
+    hits = sorted(glob.glob("/dev/serial/by-id/*CP210*"))
+    if hits:
+        return hits[0]
+    for tty in sorted(glob.glob("/sys/class/tty/ttyUSB*")):
+        dev = os.path.realpath(os.path.join(tty, "device"))
+        for d in (dev, os.path.dirname(dev), os.path.dirname(os.path.dirname(dev))):
+            try:
+                with open(os.path.join(d, "idVendor")) as v, open(os.path.join(d, "idProduct")) as p:
+                    if (v.read().strip(), p.read().strip()) == ("10c4", "ea60"):
+                        return "/dev/" + os.path.basename(tty)
+            except OSError:
+                continue
+    return None
+
+
+GPIO_SYSFS = "/sys/class/gpio"
+
+
+def gpio_number(bank: str, offset: int) -> Optional[int]:
+    """Global sysfs GPIO number for line `offset` of the controller labelled
+    `bank` (e.g. "gpio1"). The bases are assigned at boot, so look them up."""
+    for chip in glob.glob(f"{GPIO_SYSFS}/gpiochip*"):
+        try:
+            with open(f"{chip}/label") as lf, open(f"{chip}/base") as bf:
+                if lf.read().strip() == bank:
+                    return int(bf.read()) + offset
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+@contextlib.contextmanager
+def gpio_held_low(line: tuple):
+    """Drive a host GPIO low while the block runs, then release it back to an
+    input. Yields False, and drives nothing, if the line cannot be driven.
+    Needs a writable /sys/class/gpio, i.e. the host or a privileged container."""
+    n = gpio_number(*line)
+    if n is None:
+        log(f"gpio: no GPIO controller labelled {line[0]}")
+        yield False
+        return
+    node = f"{GPIO_SYSFS}/gpio{n}"
+    exported_here = not os.path.exists(node)
+    try:
+        if exported_here:
+            with open(f"{GPIO_SYSFS}/export", "w") as f:
+                f.write(str(n))
+        with open(f"{node}/direction", "w") as f:
+            f.write("low")  # output, driven low, in one step
+    except OSError as e:
+        log(f"gpio: gpio{n}: {e.strerror or e}")
+        yield False
+        return
+    log(f"gpio: {line[0]} line {line[1]} (gpio{n}) low")
+    try:
+        yield True
+    finally:
+        try:
+            with open(f"{node}/direction", "w") as f:
+                f.write("in")
+            if exported_here:
+                with open(f"{GPIO_SYSFS}/unexport", "w") as f:
+                    f.write(str(n))
+        except OSError as e:
+            log(f"gpio: gpio{n}: release failed: {e.strerror or e}")
+        log(f"gpio: {line[0]} line {line[1]} released")
+
+
+def pulse_reset(line: tuple, low_s: float = 0.05) -> bool:
+    """Pulse an active-low nRESET, then release it back to an input (the
+    modules pull it up; docs/ai/original-radio-fw.md)."""
+    with gpio_held_low(line) as ok:
+        if ok:
+            time.sleep(low_s)
+    return ok
+
+
+@dataclasses.dataclass
+class Radio:
+    key: str
+    chip: str
+    dt_node: str  # regulator node under /proc/device-tree
+    find_port: Callable[[], Optional[str]]
+    probes: list
+    reset_line: tuple  # (GPIO controller label, line) of nRESET
+    rts: bool = False
+
+
+MG12_RESET_LINE = ("gpio1", 0)  # GPIO1_A0
+MG12_HATCH_LINE = ("gpio1", 3)  # GPIO1_A3, wired to the module's PA4 through R154
+
+RADIOS = [
+    Radio("efr32bg22", "EFR32BG22 (Bluetooth)", "onboard-efr32bg22",
+          lambda: "/dev/ttyS0",
+          [Probe("BGAPI", [115200], probe_bgapi),
+           Probe("HCI", [115200, 460800], probe_hci),
+           Probe("Gecko bootloader", [115200], probe_gecko_bootloader)],
+          reset_line=("gpio2", 18)),  # GPIO2_C2
+    Radio("efr32mg12", "EFR32MG12 (Zigbee / Thread)", "onboard-efr32mg12",
+          find_cp2102,
+          [Probe("Futurehome", [115200], probe_futurehome),
+           Probe("EZSP", [115200], probe_ezsp),
+           Probe("Spinel", [460800, 115200], probe_spinel),
+           Probe("Gecko bootloader", [115200], probe_gecko_bootloader)],
+          reset_line=MG12_RESET_LINE,
+          rts=True),
+    Radio("zgm130s", "ZGM130S (Z-Wave / wM-Bus)", "onboard-zgm130s",
+          lambda: "/dev/ttyS1",
+          [Probe("Z-Wave", [115200], probe_zwave),
+           Probe("wM-Bus", [115200], probe_wmbus),
+           Probe("Gecko bootloader", [115200], probe_gecko_bootloader)],
+          reset_line=("gpio3", 7)),  # GPIO3_A7
+]
+
+
+def power_state(radio: Radio) -> str:
+    """Read the radio's power overlay state back from the live device tree.
+
+    The base tree declares each regulator active-low so the chip stays off;
+    the *-power-on overlay adds enable-active-high, and *-power-manualcontrol
+    disables the node.
+    """
+    node = os.path.join("/proc/device-tree", radio.dt_node)
+    if not os.path.isdir(node):
+        return "unknown"
+    try:
+        with open(os.path.join(node, "status"), "rb") as f:
+            if f.read().rstrip(b"\x00") == b"disabled":
+                return "manual"
+    except OSError:
+        pass
+    return "on" if os.path.exists(os.path.join(node, "enable-active-high")) else "off"
+
+
+def port_users(path: str) -> list:
+    """Processes (visible to us) holding `path` open."""
+    target = os.path.realpath(path)
+    users = []
+    for fd in glob.glob("/proc/[0-9]*/fd/*"):
+        try:
+            if os.readlink(fd) == target:
+                pid = fd.split("/")[2]
+                with open(f"/proc/{pid}/comm") as f:
+                    users.append(f"{f.read().strip()} (pid {pid})")
+        except OSError:
+            continue
+    return sorted(set(users))
+
+
+# --------------------------------------------------------------------------
+# Detection driver
+# --------------------------------------------------------------------------
+
+
+def detect_radio(radio: Radio, port_path: Optional[str], ctx: ProbeContext,
+                 force: bool = False) -> dict:
+    result = {"radio": radio.key, "chip": radio.chip, "port": port_path,
+              "power": power_state(radio),
+              "detected": None, "error": None}
+    if port_path is None or not os.path.exists(port_path):
+        result["error"] = "serial port not found"
+        return result
+    if result["power"] == "off":
+        result["error"] = "radio is unpowered (power-on overlay not applied)"
+        return result
+    users = [u for u in port_users(port_path) if not u.endswith(f"(pid {os.getpid()})")]
+    if users and not force:
+        result["error"] = f"port in use by {', '.join(users)}; stop it or pass --force"
+        return result
+
+    try:
+        det = run_probes(radio, port_path, ctx)
+        if det is None and ctx.allow_reset:
+            # A chip can be wedged rather than absent: the stock EFR32MG12
+            # was once found silent hours after power-on, for no known
+            # reason, and answered normally after an nRESET pulse. Reboot
+            # it with the port open and try once more.
+            if reset_with_port_open(radio, port_path):
+                result["reset"] = True
+                det = run_probes(radio, port_path, ctx)
+            else:
+                result["error"] = ("no known protocol answered, and nRESET could not be "
+                                   "pulsed (needs a privileged container)")
+                return result
+    except OSError as e:
+        result["error"] = f"{port_path}: {e.strerror or e}"
+        return result
+    if det:
+        result["detected"] = dataclasses.asdict(det)
+    else:
+        result["error"] = "no known protocol answered"
+    return result
+
+
+def run_probes(radio: Radio, port_path: str, ctx: ProbeContext) -> Optional[Detection]:
+    for probe in radio.probes:
+        for baud in probe.bauds:
+            log(f"{radio.key}: trying {probe.name} @ {baud}")
+            with SerialPort(port_path, baud, rts=radio.rts) as port:
+                det = probe.fn(port, ctx)
+            if det:
+                det.baud = baud
+                return det
+    return None
+
+
+def reset_with_port_open(radio: Radio, port_path: str, settle_s: float = 2.0) -> bool:
+    log(f"{radio.key}: nothing answered; pulsing nRESET")
+    with SerialPort(port_path, 115200, rts=radio.rts) as port:
+        if not pulse_reset(radio.reset_line):
+            return False
+        deadline = time.monotonic() + settle_s
+        while port.fill(deadline):  # let the boot messages drain
+            pass
+    return True
+
+
+# --------------------------------------------------------------------------
+# Flashing
+# --------------------------------------------------------------------------
+
+
+class FlashError(Exception):
+    pass
+
+
+GBL_TAG_NAMES = {
+    0x03A617EB: "header", 0xF40A0AF4: "application", 0xF50909F5: "bootloader",
+    0x5EA617EB: "se-upgrade", 0xFE0101FE: "program", 0xFD0303FD: "erase-program",
+    0xFD0505FD: "program-lz4", 0xFD0707FD: "program-lzma", 0xF60808F6: "metadata",
+    0xF70A0AF7: "signature", 0xFA0606FA: "encryption-header", 0xF90707F9: "encrypted-data",
+    0xF30B0BF3: "certificate", 0xF20C0CF2: "version-dependency", 0xFC0404FC: "end",
+}
+
+
+@dataclasses.dataclass
+class GblInfo:
+    size: int
+    tags: list
+    app_version: Optional[int] = None
+
+    @property
+    def signed(self) -> bool:
+        return "signature" in self.tags
+
+    @property
+    def encrypted(self) -> bool:
+        return "encryption-header" in self.tags
+
+    def describe(self) -> str:
+        parts = [f"{self.size} bytes", ", ".join(self.tags)]
+        if self.app_version is not None:
+            parts.append(f"application version 0x{self.app_version:08x}")
+        parts.append("signed" if self.signed else "unsigned")
+        parts.append("encrypted" if self.encrypted else "unencrypted")
+        return "; ".join(parts)
+
+
+def parse_gbl(data: bytes) -> GblInfo:
+    """Walk the tags of a Gecko bootloader image and check its CRC-32."""
+    import zlib
+
+    tags, off, app_version = [], 0, None
+    while True:
+        if off + 8 > len(data):
+            raise FlashError("not a GBL file: truncated tag header")
+        tag, length = struct.unpack_from("<II", data, off)
+        if off == 0 and tag != 0x03A617EB:
+            raise FlashError("not a GBL file: does not start with a header tag")
+        if off + 8 + length > len(data):
+            raise FlashError(f"not a GBL file: tag 0x{tag:08x} runs past the end")
+        name = GBL_TAG_NAMES.get(tag, f"0x{tag:08x}")
+        if name == "application" and length >= 8:
+            app_version = struct.unpack_from("<I", data, off + 12)[0]
+        tags.append(name)
+        off += 8 + length
+        if name == "end":
+            break
+    if off != len(data):
+        raise FlashError(f"GBL end tag at {off}, but the file is {len(data)} bytes")
+    if struct.unpack_from("<I", data, len(data) - 4)[0] != zlib.crc32(data[:-4]):
+        raise FlashError("GBL CRC-32 does not match: file is damaged")
+    return GblInfo(len(data), tags, app_version)
+
+
+XM_SOH, XM_EOT, XM_ACK, XM_NAK, XM_CAN, XM_C = 0x01, 0x04, 0x06, 0x15, 0x18, 0x43
+
+
+def _wait_byte(port: SerialPort, wanted: set, timeout: float) -> Optional[int]:
+    deadline = time.monotonic() + timeout
+    while True:
+        while port.buf:
+            b = port.buf.pop(0)
+            if b in wanted:
+                return b
+        if not port.fill(deadline):
+            return None
+
+
+def _write_quiet(port: SerialPort, data: bytes) -> None:
+    """Like SerialPort.write without the per-call hex dump (thousands of packets)."""
+    view = memoryview(data)
+    while view:
+        try:
+            view = view[os.write(port.fd, view):]
+        except BlockingIOError:
+            select.select([], [port.fd], [], 0.1)
+
+
+def xmodem_send(port: SerialPort, data: bytes, progress: Callable[[int, int], None] = None,
+                start_timeout: float = 10.0, ack_timeout: float = 5.0, retries: int = 10) -> None:
+    """XMODEM-CRC, 128-byte blocks. The last block is padded with zeros, as
+    zigbee-ad does."""
+    if _wait_byte(port, {XM_C}, start_timeout) is None:
+        raise FlashError("receiver never asked for data ('C')")
+    data = data + bytes((-len(data)) % 128)
+    total = len(data) // 128
+    for n in range(1, total + 1):
+        block = data[(n - 1) * 128:n * 128]
+        pkt = (bytes([XM_SOH, n & 0xFF, 0xFF - (n & 0xFF)]) + block
+               + struct.pack(">H", crc16_ccitt(block, 0)))
+        for attempt in range(retries):
+            _write_quiet(port, pkt)
+            r = _wait_byte(port, {XM_ACK, XM_NAK, XM_CAN}, ack_timeout)
+            if r == XM_ACK:
+                break
+            if r == XM_CAN:
+                raise FlashError(f"receiver cancelled at block {n}")
+            log(f"xmodem: block {n} {'timeout' if r is None else 'NAK'} (attempt {attempt + 1})")
+        else:
+            _write_quiet(port, bytes([XM_CAN] * 3))
+            raise FlashError(f"block {n} not acknowledged after {retries} attempts")
+        if progress:
+            progress(n, total)
+    _write_quiet(port, bytes([XM_EOT]))
+    if _wait_byte(port, {XM_ACK}, ack_timeout) is None:
+        raise FlashError("end of transfer (EOT) not acknowledged")
+
+
+def fh_request_retry(port: SerialPort, sig: int, tries: int = 5,
+                     timeout: float = 2.0) -> Optional[bytes]:
+    """The Futurehome bootloader drops requests for a few seconds after it
+    starts and after a DFU result, so retry before giving up."""
+    for _ in range(tries):
+        r = fh_request(port, sig, timeout=timeout)
+        if r is not None:
+            return r
+        log(f"fh: 0x{sig:04x} unanswered, retrying")
+    return None
+
+
+def fh_wait_event(port: SerialPort, sig: int, timeout: float) -> Optional[bytes]:
+    deadline = time.monotonic() + timeout
+    while True:
+        f = fh_read(port, deadline)
+        if f is None:
+            return None
+        if f[0] == 0x80 and f[1] == sig:
+            return f[2]
+
+
+def _fh_await_bootloader(port: SerialPort) -> Optional[bytes]:
+    """After the chip was told to reboot into its bootloader: let it start,
+    then ping it. The Futurehome bootloader announces itself with 0x000A
+    events and ignores requests for a moment after starting."""
+    fh_wait_event(port, 0x000A, 3.0)
+    time.sleep(1.5)
+    port.flush_input()
+    return fh_request_retry(port, 0x0000)
+
+
+def ezsp_launch_bootloader(port: SerialPort) -> Optional[bool]:
+    """Ask an EZSP NCP to reboot into the standalone bootloader. None if no
+    NCP answers; raises FlashError if one answers but refuses."""
+    ezsp = Ezsp(port)
+    if ezsp.start() is None:
+        return None
+    if ezsp.handshake() is None:
+        raise FlashError("an EZSP NCP reset, but did not answer the version command")
+    status = ezsp.command(EZSP_LAUNCH_STANDALONE_BOOTLOADER, bytes([EZSP_BOOTLOADER_MODE]))
+    if status is None:
+        raise FlashError("the EZSP NCP did not answer launchStandaloneBootloader")
+    if status[:1] != b"\x00":
+        raise FlashError(f"the EZSP NCP refused launchStandaloneBootloader: status {status.hex()}")
+    return True
+
+
+HATCH_LEAD_S = 0.1   # PA4 low before nRESET
+HATCH_HOLD_S = 2.0   # PA4 low after nRESET: bootloader + system init + 50 ms check
+
+
+def escape_hatch(reset_line: tuple, hatch_line: tuple) -> bool:
+    """Hold the module's PA4 low (through `hatch_line`) across an nRESET pulse.
+    Firmware built from tools/radio/firmware/efr32mg12 reads PA4 at start-up
+    and reboots into the bootloader if it stays low for 50 ms. Firmware
+    without the hatch just restarts; the stock firmware ignores PA4. False if
+    either line could not be driven."""
+    with gpio_held_low(hatch_line) as ok:
+        if not ok:
+            return False
+        time.sleep(HATCH_LEAD_S)
+        if not pulse_reset(reset_line):
+            return False
+        time.sleep(HATCH_HOLD_S)
+    return True
+
+
+def enter_bootloader_efr32mg12(port: SerialPort, say: Callable[[str], None],
+                               via: str = "auto") -> None:
+    """Get the chip into the Futurehome bootloader, or raise FlashError.
+
+    auto:  whatever the running firmware offers: the stock application's
+           "SoC Booloader start" (0x0006), or EZSP launchStandaloneBootloader;
+           the PA4 escape hatch if neither answers.
+    hatch: the PA4 escape hatch straight away.
+    """
+    ping = None
+    if via == "auto":
+        ping = fh_request_retry(port, 0x0000, tries=3, timeout=1.0)
+        if ping == bytes([FH_PING_BOOTLOADER]):
+            say("already in the Futurehome bootloader")
+            return
+        if ping == b"\x04":
+            say("Futurehome application running; entering its bootloader")
+            if fh_request(port, 0x0006, timeout=2.0) != b"\x00":
+                raise FlashError("SoC Booloader start (0x0006) was not accepted")
+            ping = _fh_await_bootloader(port)
+        elif ping is None and ezsp_launch_bootloader(port):
+            say("EZSP NCP running; it accepted launchStandaloneBootloader")
+            ping = _fh_await_bootloader(port)
+        elif ping is not None:
+            raise FlashError(f"unexpected ping status from the Futurehome firmware: {ping.hex()}")
+    if ping is None:
+        say("trying the escape hatch: PA4 held low across an nRESET pulse")
+        if not escape_hatch(MG12_RESET_LINE, MG12_HATCH_LINE):
+            raise FlashError("the chip runs neither the Futurehome firmware nor an EZSP NCP, "
+                             "and nRESET and PA4 could not be driven for the escape hatch "
+                             "(needs a privileged container)")
+        ping = _fh_await_bootloader(port)
+        if ping == b"\x04":
+            say("the stock application restarted; entering its bootloader")
+            return enter_bootloader_efr32mg12(port, say, "auto")
+    if ping != bytes([FH_PING_BOOTLOADER]):
+        raise FlashError("the chip did not end up in the Futurehome bootloader "
+                         f"(ping {ping.hex() if ping else 'unanswered'})")
+    say("in the Futurehome bootloader")
+
+
+def flash_efr32mg12(port_path: str, image: bytes, say: Callable[[str], None],
+                    progress: Callable[[int, int], None] = None) -> None:
+    """Stock Futurehome DFU (docs/ai/original-radio-fw.md): get into the
+    bootloader (enter_bootloader_efr32mg12), SoC DFU start (0x0007),
+    XMODEM-CRC of the GBL, SoC DFU result (0x0008), SoC Main start (0x0009).
+    Also resumes from a chip that is already sitting in the bootloader, e.g.
+    after an interrupted transfer."""
+    with SerialPort(port_path, 115200, rts=True) as port:
+        enter_bootloader_efr32mg12(port, say)
+        say("starting DFU")
+        if fh_request_retry(port, 0x0007) != b"\x00":
+            raise FlashError("SoC DFU start (0x0007) was not accepted")
+        time.sleep(0.2)
+        xmodem_send(port, image, progress)
+        result = fh_wait_event(port, 0x0008, 60.0)
+        if result is None:
+            raise FlashError("no SoC DFU result (0x0008) after the transfer; "
+                             "the chip stays in the bootloader")
+        if result[:1] != b"\x00":
+            raise FlashError(f"bootloader rejected the image: DFU result {result.hex(' ')}; "
+                             "the chip stays in the bootloader")
+        say("bootloader accepted the image; starting the application")
+        if fh_request_retry(port, 0x0009) != b"\x00":
+            raise FlashError("SoC Main start (0x0009) was not accepted; the chip is still "
+                             "in the bootloader")
+        deadline = time.monotonic() + 3.0
+        while port.fill(deadline):  # boot messages
+            pass
+
+
+@dataclasses.dataclass
+class Flasher:
+    fn: Callable
+    warning: str
+
+
+FLASHERS = {
+    "efr32mg12": Flasher(
+        flash_efr32mg12,
+        "This tool gets back into the bootloader from the stock Futurehome firmware, from "
+        "any EZSP NCP (launchStandaloneBootloader), and from firmware built in "
+        "tools/radio/firmware/efr32mg12 (PA4 escape hatch). Any other firmware may leave "
+        "the chip reachable only over SWD."),
+}
+
+
+def format_result(r: dict) -> str:
+    lines = [f"{r['chip']}  [{r['port'] or '-'}]  power: {r['power']}"]
+    d = r["detected"]
+    if d:
+        head = f"  {d['firmware']}"
+        if d["version"]:
+            head += f", version {d['version']}"
+        if d["stock"]:
+            head += "  (stock Futurehome firmware)"
+        lines.append(head)
+        if r.get("reset"):
+            lines.append("    (answered only after an nRESET pulse)")
+        lines.append(f"    protocol: {d['protocol']} @ {d['baud']} baud")
+        for k, v in d["details"].items():
+            lines.append(f"    {k}: {v}")
+    else:
+        lines.append(f"  not identified: {r['error']}")
+    return "\n".join(lines)
+
+
+def cmd_detect(args, ap) -> int:
+    overrides = {}
+    for spec in args.port:
+        key, sep, path = spec.partition("=")
+        if not sep or key not in {r.key for r in RADIOS}:
+            ap.error(f"--port wants CHIP=PATH with CHIP one of {', '.join(r.key for r in RADIOS)}")
+        overrides[key] = path
+
+    ctx = ProbeContext(allow_reset=not args.no_reset)
+    results = []
+    for radio in RADIOS:
+        if args.radio and radio.key not in args.radio:
+            continue
+        port = overrides.get(radio.key) or radio.find_port()
+        r = detect_radio(radio, port, ctx, force=args.force)
+        results.append(r)
+        if not args.json:
+            print(format_result(r), flush=True)
+    if args.json:
+        print(json.dumps(results, indent=2))
+    return 0 if all(r["detected"] for r in results) else 1
+
+
+def cmd_flash(args, ap) -> int:
+    radio = next(r for r in RADIOS if r.key == args.chip)
+    flasher = FLASHERS[radio.key]
+    try:
+        with open(args.image, "rb") as f:
+            image = f.read()
+        info = parse_gbl(image)
+    except (OSError, FlashError) as e:
+        print(f"error: {args.image}: {e}", file=sys.stderr)
+        return 2
+    print(f"Image: {args.image}\n  {info.describe()}")
+
+    port = args.port or radio.find_port()
+    if port is None or not os.path.exists(port):
+        print(f"error: {radio.chip}: serial port not found", file=sys.stderr)
+        return 2
+    if power_state(radio) == "off":
+        print(f"error: {radio.chip} is unpowered (power-on overlay not applied)", file=sys.stderr)
+        return 2
+    users = [u for u in port_users(port) if not u.endswith(f"(pid {os.getpid()})")]
+    if users and not args.force:
+        print(f"error: {port} is in use by {', '.join(users)}; stop it or pass --force",
+              file=sys.stderr)
+        return 2
+
+    before = detect_radio(radio, port, ProbeContext(allow_reset=False), force=True)
+    print("Now on the chip:\n" + format_result(before))
+    print(f"\nWarning: {flasher.warning}")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("error: not a terminal; pass --yes to flash without asking", file=sys.stderr)
+            return 2
+        if input(f"Type 'yes' to write this image to the {radio.chip}: ").strip() != "yes":
+            print("Not flashed.")
+            return 1
+
+    last = [-1]
+
+    def progress(n, total):
+        pct = n * 100 // total
+        if pct // 10 != last[0] // 10 or n == total:
+            print(f"  {pct:3d}%  block {n}/{total}", flush=True)
+            last[0] = pct
+
+    start = time.monotonic()
+    try:
+        flasher.fn(port, image, lambda m: print(m, flush=True), progress)
+    except (FlashError, OSError) as e:
+        print(f"error: flashing failed: {e}", file=sys.stderr)
+        print("Run 'detect' to see the chip's state; a chip left in the Futurehome "
+              "bootloader can be flashed again.", file=sys.stderr)
+        return 1
+    print(f"Flashed in {time.monotonic() - start:.0f} s.")
+
+    after = detect_radio(radio, port, ProbeContext(), force=True)
+    print("Now on the chip:\n" + format_result(after))
+    return 0 if after["detected"] else 1
+
+
+def cmd_bootloader(args, ap) -> int:
+    radio = next(r for r in RADIOS if r.key == args.chip)
+    port_path = args.port or radio.find_port()
+    if port_path is None or not os.path.exists(port_path):
+        print(f"error: {radio.chip}: serial port not found", file=sys.stderr)
+        return 2
+    users = [u for u in port_users(port_path) if not u.endswith(f"(pid {os.getpid()})")]
+    if users and not args.force:
+        print(f"error: {port_path} is in use by {', '.join(users)}; stop it or pass --force",
+              file=sys.stderr)
+        return 2
+    try:
+        with SerialPort(port_path, 115200, rts=True) as port:
+            enter_bootloader_efr32mg12(port, lambda m: print(m, flush=True), args.via)
+    except (FlashError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print("The chip waits in the bootloader. 'flash' writes an image from here.")
+    return 0
+
+
+def main(argv=None) -> int:
+    global VERBOSE
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("detect", help="identify the firmware on each radio")
+    d.add_argument("--radio", choices=[r.key for r in RADIOS], action="append",
+                   help="only probe this chip (repeatable)")
+    d.add_argument("--port", action="append", default=[], metavar="CHIP=PATH",
+                   help="override a chip's serial port, e.g. efr32mg12=/dev/ttyUSB1")
+    d.add_argument("--no-reset", action="store_true",
+                   help="never reset a chip: no BGAPI 2.x version, no nRESET retry")
+    d.add_argument("--force", action="store_true",
+                   help="probe even if another process has the port open")
+    d.add_argument("--json", action="store_true", help="machine-readable output")
+    d.add_argument("-v", "--verbose", action="store_true", help="hex dump traffic to stderr")
+
+    f = sub.add_parser("flash", help="write a GBL image through the chip's stock bootloader")
+    f.add_argument("chip", choices=sorted(FLASHERS), help="chip to flash")
+    f.add_argument("image", help="GBL file")
+    f.add_argument("--port", metavar="PATH", help="override the chip's serial port")
+    f.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    f.add_argument("--force", action="store_true",
+                   help="flash even if another process has the port open")
+    f.add_argument("-v", "--verbose", action="store_true", help="hex dump traffic to stderr")
+
+    b = sub.add_parser("bootloader", help="reboot a chip into its bootloader and leave it there")
+    b.add_argument("chip", choices=["efr32mg12"], help="chip to switch")
+    b.add_argument("--via", choices=["auto", "hatch"], default="auto",
+                   help="auto: use what the running firmware offers, falling back to the "
+                        "escape hatch; hatch: PA4 escape hatch with nRESET only")
+    b.add_argument("--port", metavar="PATH", help="override the chip's serial port")
+    b.add_argument("--force", action="store_true",
+                   help="go ahead even if another process has the port open")
+    b.add_argument("-v", "--verbose", action="store_true", help="hex dump traffic to stderr")
+
+    args = ap.parse_args(argv)
+    VERBOSE = args.verbose
+    return {"detect": cmd_detect, "flash": cmd_flash, "bootloader": cmd_bootloader}[args.cmd](args, ap)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
