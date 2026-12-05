@@ -1,0 +1,19 @@
+[Unit]
+Description=Bluetooth HCI controller on /dev/%I (H4, no flow control)
+Documentation=file:///usr/sbin/cube2v0-eu-radios
+BindsTo=dev-%i.device
+After=dev-%i.device
+Before=bluetooth.service
+
+[Service]
+Type=simple
+Environment=HCI_BAUD=115200
+# Written by cube2v0-eu-radios.
+EnvironmentFile=-/run/cube2v0-eu/hci-uart-%i.env
+ExecStartPre=modprobe hci_uart
+# -N: no RTS/CTS. The Cube's radio UARTs have no CTS wired; with flow control
+# on, the host never transmits and the HCI Reset times out.
+ExecStart=btattach -B /dev/%I -P h4 -S ${HCI_BAUD} -N
+ExecStartPost=/usr/sbin/cube2v0-eu-radios bluetooth-up
+Restart=on-failure
+RestartSec=5

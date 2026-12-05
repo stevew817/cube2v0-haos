@@ -1,0 +1,238 @@
+#!/bin/sh
+# Detect the firmware on each Cube-2v0-EU radio and start the host services
+# it needs. Run at boot by cube2v0-eu-radios.service, before the Supervisor,
+# so Home Assistant finds e.g. a Bluetooth adapter when it starts.
+#
+#   cube2v0-eu-radios start          probe every radio, start what is needed
+#   cube2v0-eu-radios status         print the last results
+#   cube2v0-eu-radios bluetooth-up   (from cube2v0-eu-hci-uart@.service)
+#
+# Each radio has a probe sequence that is safe for every firmware that may be
+# on it (the same order tools/radio/cube_radio.py uses), and an action per
+# detected firmware. A firmware that applications open themselves (EZSP for
+# ZHA/Zigbee2MQTT, the Z-Wave serial API for Z-Wave JS) needs no action; the
+# port is left free for them. A port that another process holds is not
+# probed.
+#
+# Results: /run/cube2v0-eu/radios, one line per radio:
+#   RADIO PORT FIRMWARE ACTION
+#
+# Optional settings in /mnt/data/cube2v0-eu/radios.conf (shell syntax):
+#   RADIOS_SKIP="zgm130s"   radios never to probe (e.g. while working on one)
+#   BG22_HCI_BAUD=115200    baud rate of the EFR32BG22 HCI RCP
+# The same variables can be set in the environment for a one-off run.
+#
+# Plain POSIX sh: the host's shell is BusyBox ash.
+#
+# After reflashing a radio (tools/radio/cube_radio.py), stop its service
+# first (e.g. `systemctl stop cube2v0-eu-hci-uart@ttyS0`) so the port is free,
+# then run `systemctl restart cube2v0-eu-radios`.
+
+set -u
+
+STATE_DIR=/run/cube2v0-eu
+STATE=$STATE_DIR/radios
+CONF=/mnt/data/cube2v0-eu/radios.conf
+
+RADIOS_SKIP=${RADIOS_SKIP:-}
+BG22_HCI_BAUD=${BG22_HCI_BAUD:-115200}
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+
+log() { echo "$*"; }
+
+# --------------------------------------------------------------------------
+# Serial probing
+# --------------------------------------------------------------------------
+
+# "1a c0 38" -> the bytes, on stdout (as octal escapes, which every printf
+# understands).
+hex_bytes() {
+    local h esc=""
+    for h in $1; do esc="$esc\\$(printf %03o "0x$h")"; done
+    printf "$esc"
+}
+
+# probe PORT BAUD FLOW "REQUEST HEX" WAIT_SECONDS
+# Sends the request and prints every byte received within WAIT_SECONDS, as
+# space-separated lowercase hex. FLOW is crtscts or -crtscts.
+probe() {
+    local port=$1 baud=$2 flow=$3 req=$4 wait=$5 tmp
+    # BusyBox stty reads the settings back and fails if any differ; the
+    # cp210x driver (EFR32MG12) never reports them back exactly, although
+    # they apply. So check the speed instead of stty's exit status.
+    stty -F "$port" "$baud" raw -echo "$flow" cs8 -cstopb -parenb clocal 2>/dev/null
+    [ "$(stty -F "$port" speed 2>/dev/null)" = "$baud" ] || return 1
+    exec 3<>"$port" || return 1
+    timeout 0.05 cat <&3 >/dev/null 2>&1    # drop anything already waiting
+    tmp=$(mktemp)
+    hex_bytes "$req" >&3
+    timeout "$wait" cat <&3 >"$tmp" 2>/dev/null
+    exec 3>&-
+    od -An -v -tx1 "$tmp" | tr -s ' \n' '  ' | sed 's/^ //; s/ $//'
+    rm -f "$tmp"
+}
+
+# reply_has "REPLY HEX" "PATTERN HEX"
+reply_has() {
+    case " $1 " in *" $2 "*) return 0 ;; esac
+    return 1
+}
+
+port_in_use() {
+    [ -n "$(fuser "$1" 2>/dev/null)" ]
+}
+
+# --------------------------------------------------------------------------
+# EFR32BG22 (Bluetooth), /dev/ttyS0, no flow control
+# --------------------------------------------------------------------------
+
+BG22_PORT=/dev/ttyS0
+
+# HCI first: the BGAPI application, the inspector and the DFU bootloader all
+# drop bytes that do not start a BGAPI command (0x20), so an HCI command
+# (0x01) is ignored by them. BGAPI hello next, which the bootloader ignores.
+# The DFU-only command last, once nothing else answered.
+detect_efr32bg22() {
+    local port=$BG22_PORT r
+    r=$(probe "$port" "$BG22_HCI_BAUD" -crtscts "01 01 10 00" 0.3)
+    # Command Complete for HCI_Read_Local_Version_Information, status 0.
+    if reply_has "$r" "04 0e 0c 01 01 10 00"; then echo hci-rcp; return; fi
+    r=$(probe "$port" 115200 -crtscts "20 00 01 00" 0.3)
+    if reply_has "$r" "20 02 01 00 00 00"; then
+        r=$(probe "$port" 115200 -crtscts "20 00 ff 00" 0.3)
+        # Our inspector identifies itself as "cube-bg22-inspector ...".
+        if reply_has "$r" "ff 00 00 00 63 75 62 65"; then echo inspector; else echo bgapi-ncp; fi
+        return
+    fi
+    r=$(probe "$port" 115200 -crtscts "20 04 00 01 00 00 00 00" 0.3)
+    if reply_has "$r" "20 02 00 01 00 00"; then echo gecko-bgapi-dfu; return; fi
+    echo unknown
+}
+
+action_efr32bg22_hci_rcp() {
+    mkdir -p "$STATE_DIR"
+    echo "HCI_BAUD=$BG22_HCI_BAUD" > "$STATE_DIR/hci-uart-ttyS0.env"
+    systemctl --no-block start cube2v0-eu-hci-uart@ttyS0.service
+    echo cube2v0-eu-hci-uart@ttyS0.service
+}
+
+# --------------------------------------------------------------------------
+# EFR32MG12 (Zigbee/Thread), CP2102N USB serial, RTS/CTS
+# --------------------------------------------------------------------------
+
+mg12_port() {
+    local p
+    for p in /dev/serial/by-id/usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_*-if00-port0; do
+        [ -e "$p" ] && { echo "$p"; return; }
+    done
+}
+
+# EZSP first: ASH RST (with a leading CANCEL), answered by RSTACK, version 2.
+# Then Spinel (OpenThread RCP): HDLC-framed PROP_VALUE_GET PROTOCOL_VERSION,
+# answered by PROP_VALUE_IS for the same property. The same order and
+# frames as tools/radio/cube_radio.py.
+detect_efr32mg12() {
+    local port=$1 r baud
+    r=$(probe "$port" 115200 crtscts "1a c0 38 bc 7e" 2.5)
+    if reply_has "$r" "c1 02"; then echo ezsp; return; fi
+    for baud in 460800 115200; do
+        r=$(probe "$port" "$baud" crtscts "7e 81 02 01 c5 b2 7e" 0.6)
+        if reply_has "$r" "81 06 01"; then echo spinel; return; fi
+    done
+    echo unknown
+}
+
+# ZHA and Zigbee2MQTT open the port themselves.
+action_efr32mg12_ezsp() { echo none; }
+# The OpenThread Border Router add-on opens the port itself.
+action_efr32mg12_spinel() { echo none; }
+
+# --------------------------------------------------------------------------
+# ZGM130S (Z-Wave), /dev/ttyS1, no flow control
+# --------------------------------------------------------------------------
+
+ZGM_PORT=/dev/ttyS1
+
+# Serial API GET_VERSION. The answer is ACK, then a response frame for 0x15,
+# which is acknowledged so the module does not retransmit it.
+detect_zgm130s() {
+    local port=$ZGM_PORT r
+    r=$(probe "$port" 115200 -crtscts "01 03 00 15 e9" 0.5)
+    if reply_has "$r" "01 15"; then
+        probe "$port" 115200 -crtscts "06" 0.05 >/dev/null
+        echo zwave-serialapi
+        return
+    fi
+    echo unknown
+}
+
+# Z-Wave JS opens the port itself.
+action_zgm130s_zwave_serialapi() { echo none; }
+
+# --------------------------------------------------------------------------
+
+# run_radio NAME PORT -> appends one line to the state file
+run_radio() {
+    local name=$1 port=$2 fw action fn
+    if [ -z "$port" ] || [ ! -e "$port" ]; then
+        echo "$name - absent -" >> "$STATE.new"
+        log "$name: no serial port"
+        return
+    fi
+    case " $RADIOS_SKIP " in *" $name "*)
+        echo "$name $port skipped -" >> "$STATE.new"
+        log "$name: skipped (RADIOS_SKIP)"
+        return ;;
+    esac
+    if port_in_use "$port"; then
+        fw=$(grep "^$name " "$STATE" 2>/dev/null | awk '{print $3}')
+        echo "$name $port ${fw:-in-use} in-use" >> "$STATE.new"
+        log "$name: $port is in use, not probed"
+        return
+    fi
+    fw=$("detect_$name" "$port")
+    fn="action_${name}_$(echo "$fw" | tr - _)"
+    if command -v "$fn" >/dev/null 2>&1; then action=$("$fn" "$port"); else action=none; fi
+    echo "$name $port $fw $action" >> "$STATE.new"
+    log "$name: $fw on $port, host service: $action"
+}
+
+cmd_start() {
+    mkdir -p "$STATE_DIR"
+    : > "$STATE.new"
+    # The MG12 is on USB and may enumerate after this unit starts.
+    udevadm settle --timeout=10 2>/dev/null
+    for _ in $(seq 20); do [ -n "$(mg12_port)" ] && break; sleep 0.5; done
+    run_radio efr32bg22 "$BG22_PORT"
+    run_radio efr32mg12 "$(mg12_port)"
+    run_radio zgm130s "$ZGM_PORT"
+    mv "$STATE.new" "$STATE"
+}
+
+cmd_status() {
+    [ -r "$STATE" ] || { echo "no results yet; run: $0 start" >&2; return 1; }
+    printf '%-10s %-28s %-16s %s\n' RADIO PORT FIRMWARE "HOST SERVICE"
+    while read -r name port fw action; do
+        [ -e "$port" ] && port=$(readlink -f "$port")
+        printf '%-10s %-28s %-16s %s\n' "$name" "$port" "$fw" "$action"
+    done < "$STATE"
+}
+
+# Called by cube2v0-eu-hci-uart@.service once btattach runs: wait for the
+# controller to register, then start BlueZ (bluetooth.service only starts
+# when /sys/class/bluetooth exists).
+cmd_bluetooth_up() {
+    for _ in $(seq 50); do
+        ls /sys/class/bluetooth/hci* >/dev/null 2>&1 && break
+        sleep 0.1
+    done
+    systemctl --no-block start bluetooth.service
+}
+
+case "${1:-}" in
+    start) cmd_start ;;
+    status) cmd_status ;;
+    bluetooth-up) cmd_bluetooth_up ;;
+    *) echo "usage: $0 start|status|bluetooth-up" >&2; exit 2 ;;
+esac
