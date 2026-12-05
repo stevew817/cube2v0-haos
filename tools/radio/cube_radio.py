@@ -5,11 +5,15 @@
     cube_radio.py detect [--radio efr32bg22|efr32mg12|zgm130s] [--json] [-v]
     cube_radio.py flash efr32mg12 IMAGE.gbl [--yes] [-v]
     cube_radio.py bootloader efr32mg12 [--via auto|hatch] [-v]
+    cube_radio.py flash efr32bg22 IMAGE.gbl [--yes] [-v]
+    cube_radio.py bootloader efr32bg22 [--via auto|hatch] [-v]
+    cube_radio.py run efr32bg22 [-v]
 
 Each chip is probed with the protocols it could plausibly be speaking, one at a
 time, stopping at the first that answers:
 
-    EFR32BG22  /dev/ttyS0         BGAPI (stock), HCI (BlueZ RCP), Gecko bootloader
+    EFR32BG22  /dev/ttyS0         BGAPI (stock), BGAPI UART DFU bootloader,
+                                  HCI (BlueZ RCP), Gecko bootloader
     EFR32MG12  CP2102N by-id path Futurehome proprietary (stock), EZSP/ASH,
                                   Spinel/HDLC (OpenThread RCP), Gecko bootloader
     ZGM130S    /dev/ttyS1         Z-Wave Serial API (stock), wM-Bus (TODO),
@@ -330,6 +334,45 @@ def probe_bgapi(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]:
         det.version = f"{det.details['stack_version']} build {det.details['build']}"
     det.stock = det.version == "2.13.9 build 405"
     return det
+
+
+# BGAPI UART DFU: the Gecko bootloader variant on the EFR32BG22. It speaks the
+# same framing as the application, but only the DFU class (0x00) and
+# system_reset (class 0x01, id 0x01). It answers nothing else, system_hello
+# included (docs/ai/original-radio-fw.md).
+BGAPI_CLASS_DFU = 0x00
+BGAPI_DFU_RESET = 0x00             # dfu_reset(mode); the 1.10.3 bootloader leaves DFU on mode 0
+BGAPI_DFU_FLASH_SET_ADDRESS = 0x01  # deprecated no-op; the uart-dfu host sends address 0 first
+BGAPI_EVT_DFU_BOOT = 0x00          # dfu_boot(uint32 bootloader version)
+BGAPI_EVT_DFU_BOOT_FAILURE = 0x01  # dfu_boot_failure(uint16 reason), before dfu_boot
+BGAPI_EVT_SYSTEM_BOOT = 0x00
+
+
+def _bgapi_bootloader_version(word: int) -> str:
+    return f"{word >> 24}.{(word >> 16) & 0xFF}.{word & 0xFFFF}"
+
+
+def bgapi_dfu_ping(port: SerialPort, timeout: float = 0.5) -> bool:
+    """True if a BGAPI UART DFU bootloader answers. dfu_flash_set_address(0)
+    writes nothing: the bootloader acknowledges it and ignores the address."""
+    port.write(bgapi_cmd(BGAPI_CLASS_DFU, BGAPI_DFU_FLASH_SET_ADDRESS, bytes(4)))
+    rsp = bgapi_wait(port, False, BGAPI_CLASS_DFU, BGAPI_DFU_FLASH_SET_ADDRESS, timeout)
+    return rsp is not None and rsp[:2] == b"\x00\x00"
+
+
+def bgapi_wait_dfu_boot(port: SerialPort, timeout: float) -> Optional[int]:
+    """Wait for the bootloader's dfu_boot event; its bootloader version word."""
+    p = bgapi_wait(port, True, BGAPI_CLASS_DFU, BGAPI_EVT_DFU_BOOT, timeout)
+    if p is None or len(p) < 4:
+        return None
+    return struct.unpack_from("<I", p)[0]
+
+
+def probe_bgapi_dfu(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]:
+    if not bgapi_dfu_ping(port):
+        return None
+    return Detection("bgapi-dfu", "Gecko bootloader, BGAPI UART DFU (waiting for an image)",
+                     details={"leave with": "cube_radio.py run efr32bg22"})
 
 
 # --------------------------------------------------------------------------
@@ -857,6 +900,7 @@ class Radio:
     rts: bool = False
 
 
+BG22_RESET_LINE = ("gpio2", 18)  # GPIO2_C2
 MG12_RESET_LINE = ("gpio1", 0)  # GPIO1_A0
 MG12_HATCH_LINE = ("gpio1", 3)  # GPIO1_A3, wired to the module's PA4 through R154
 
@@ -864,9 +908,10 @@ RADIOS = [
     Radio("efr32bg22", "EFR32BG22 (Bluetooth)", "onboard-efr32bg22",
           lambda: "/dev/ttyS0",
           [Probe("BGAPI", [115200], probe_bgapi),
+           Probe("BGAPI DFU", [115200], probe_bgapi_dfu),
            Probe("HCI", [115200, 460800], probe_hci),
            Probe("Gecko bootloader", [115200], probe_gecko_bootloader)],
-          reset_line=("gpio2", 18)),  # GPIO2_C2
+          reset_line=BG22_RESET_LINE),
     Radio("efr32mg12", "EFR32MG12 (Zigbee / Thread)", "onboard-efr32mg12",
           find_cp2102,
           [Probe("Futurehome", [115200], probe_futurehome),
@@ -1247,6 +1292,219 @@ def flash_efr32mg12(port_path: str, image: bytes, say: Callable[[str], None],
             pass
 
 
+HCI_VS_SILABS_ENTER_BOOTLOADER = 0xFC18  # Silicon Labs controller: bootloader_rebootAndInstall()
+
+TIOCSBRK = getattr(termios, "TIOCSBRK", 0x5427)  # missing from Python's termios
+TIOCCBRK = getattr(termios, "TIOCCBRK", 0x5428)
+BG22_HATCH_LEAD_S = 0.1  # break before nRESET
+BG22_HATCH_HOLD_S = 3.0  # break after nRESET; the firmware's hold is up to about 1 s
+
+
+def escape_hatch_efr32bg22(port_path: str) -> bool:
+    """Hold a UART break (host TX low, so the module's PA06 low) across an
+    nRESET pulse. Firmware built in tools/radio/firmware/efr32bg22 reboots into
+    the bootloader if PA06 stays low at start-up; the stock bootloader and the
+    stock NCP ignore it (tested on a hub). False if nRESET could not be pulsed."""
+    with SerialPort(port_path, 115200) as port:
+        fcntl.ioctl(port.fd, TIOCSBRK)
+        try:
+            time.sleep(BG22_HATCH_LEAD_S)
+            if not pulse_reset(BG22_RESET_LINE):
+                return False
+            time.sleep(BG22_HATCH_HOLD_S)
+        finally:
+            fcntl.ioctl(port.fd, TIOCCBRK)
+    return True
+
+
+def enter_bootloader_efr32bg22(port_path: str, say: Callable[[str], None],
+                               via: str = "auto") -> int:
+    """Get the EFR32BG22 into its BGAPI UART DFU bootloader, or raise
+    FlashError. Returns the bootloader version word (0 if the chip was already
+    there and the version is not known).
+
+    Stock BGAPI NCP: system_reset(1). HCI RCP (Gecko SDK 4.x Silicon Labs
+    controller): vendor command 0xFC18, which calls bootloader_rebootAndInstall()
+    without answering. Anything else, or `via="hatch"`: the UART-break escape
+    hatch (escape_hatch_efr32bg22), which firmware from
+    tools/radio/firmware/efr32bg22 honours (docs/ai/updating-to-bluetooth-HCI.md).
+    """
+    if via == "hatch":
+        return _bg22_hatch(port_path, say)
+    with SerialPort(port_path, 115200) as port:
+        # Hello first: the bootloader ignores it, and the application never
+        # sees a DFU-class command.
+        port.write(bgapi_cmd(BGAPI_CLASS_SYSTEM, 0x00))  # system_hello
+        if bgapi_wait(port, False, BGAPI_CLASS_SYSTEM, 0x00, 0.5) is None:
+            if bgapi_dfu_ping(port):
+                say("already in the BGAPI UART DFU bootloader")
+                return 0
+        else:
+            say("BGAPI application running; sending system_reset(1)")
+            port.flush_input()
+            port.write(bgapi_cmd(BGAPI_CLASS_SYSTEM, 0x01, b"\x01"))
+            version = bgapi_wait_dfu_boot(port, 3.0)
+            if version is None:
+                raise FlashError("system_reset(1) was sent, but no dfu_boot event came back")
+            say(f"in the BGAPI UART DFU bootloader {_bgapi_bootloader_version(version)}")
+            return version
+    for baud in (115200, 460800):
+        with SerialPort(port_path, baud) as port:
+            port.write(hci_cmd(0x1001))
+            if hci_wait_complete(port, 0x1001, 0.5) is None:
+                continue
+            say(f"HCI controller at {baud} baud; sending vendor command 0x{HCI_VS_SILABS_ENTER_BOOTLOADER:04X}")
+            port.write(hci_cmd(HCI_VS_SILABS_ENTER_BOOTLOADER))
+        # The bootloader always runs at 115200.
+        with SerialPort(port_path, 115200) as port:
+            version = bgapi_wait_dfu_boot(port, 3.0)
+            if version is None and bgapi_dfu_ping(port):
+                version = 0
+            if version is None:
+                raise FlashError(f"vendor command 0x{HCI_VS_SILABS_ENTER_BOOTLOADER:04X} was "
+                                 "sent, but the BGAPI UART DFU bootloader did not answer")
+            say("in the BGAPI UART DFU bootloader"
+                + (f" {_bgapi_bootloader_version(version)}" if version else ""))
+            return version
+    return _bg22_hatch(port_path, say)
+
+
+def _bg22_hatch(port_path: str, say: Callable[[str], None]) -> int:
+    say("trying the escape hatch: UART break (PA06 low) held across an nRESET pulse")
+    if not escape_hatch_efr32bg22(port_path):
+        raise FlashError("the chip answers neither BGAPI, its DFU bootloader, nor HCI, and "
+                         "nRESET could not be pulsed for the escape hatch "
+                         "(needs a privileged container)")
+    with SerialPort(port_path, 115200) as port:
+        if bgapi_dfu_ping(port, timeout=1.0):
+            say("in the BGAPI UART DFU bootloader (escape hatch)")
+            return 0
+    raise FlashError("the chip did not end up in the BGAPI UART DFU bootloader after the "
+                     "escape hatch; the firmware on it does not have the hatch")
+
+
+def leave_bootloader_efr32bg22(port_path: str, say: Callable[[str], None]) -> None:
+    """Start the application from the BGAPI UART DFU bootloader. The 1.10.3
+    bootloader on the hub leaves on dfu_reset(0). Raises FlashError if the
+    bootloader is still there afterwards, e.g. because the application is
+    erased or fails verification (then it sends dfu_boot again)."""
+    with SerialPort(port_path, 115200) as port:
+        if not bgapi_dfu_ping(port):
+            raise FlashError("the BGAPI UART DFU bootloader does not answer")
+        port.flush_input()
+        port.write(bgapi_cmd(BGAPI_CLASS_DFU, BGAPI_DFU_RESET, b"\x00"))
+        deadline = time.monotonic() + 3.0
+        while True:
+            msg = bgapi_read(port, deadline)
+            if msg is None:
+                break
+            is_event, cls, cid, payload = msg
+            if is_event and cls == BGAPI_CLASS_DFU and cid == BGAPI_EVT_DFU_BOOT_FAILURE:
+                reason = struct.unpack_from("<H", payload)[0] if len(payload) >= 2 else -1
+                raise FlashError(f"the bootloader refused to start the application "
+                                 f"(dfu_boot_failure 0x{reason:04x}); it stays in DFU")
+            if is_event and cls == BGAPI_CLASS_DFU and cid == BGAPI_EVT_DFU_BOOT:
+                raise FlashError("the bootloader restarted itself instead of the application; "
+                                 "the application is missing or invalid")
+            if is_event and cls == BGAPI_CLASS_SYSTEM and cid == BGAPI_EVT_SYSTEM_BOOT:
+                say("the BGAPI application booted")
+                return
+        # An HCI RCP sends nothing at boot; make sure the bootloader is gone.
+        if bgapi_dfu_ping(port):
+            raise FlashError("dfu_reset(0) was sent, but the chip is still in the bootloader")
+        say("the bootloader is gone; the application started")
+
+
+BG22_APP_BASE = 0x6000    # after the 24 kB Gecko bootloader (stock 1.10.3, read back 2026-12-04)
+BG22_FLASH_END = 0x58000  # 352 kB, the smallest BG22
+BG22_UPLOAD_CHUNK = 128   # dfu_flash_upload data bytes per packet (the bootloader takes up to 255)
+GBL_PROG_TAGS = {"program", "erase-program"}
+
+
+def gbl_prog_chunks(data: bytes) -> list:
+    """(address, bytes) of every PROG/ERASEPROG tag, in file order."""
+    out, off = [], 0
+    while off + 8 <= len(data):
+        tag, length = struct.unpack_from("<II", data, off)
+        if GBL_TAG_NAMES.get(tag) in GBL_PROG_TAGS:
+            out.append((struct.unpack_from("<I", data, off + 8)[0],
+                        bytes(data[off + 12:off + 8 + length])))
+        off += 8 + length
+    return out
+
+
+def check_gbl_efr32bg22(data: bytes) -> GblInfo:
+    """Refuse a GBL that could leave the BG22 unrecoverable when the upload
+    stops half-way. BGAPI UART DFU writes in place, so the image must:
+    - use only plain tags (header type 0, application, program, end);
+    - stay inside the application area;
+    - leave the reset vector (BG22_APP_BASE + 4) erased until a last 4-byte
+      program tag, as `gbl.py create --vector-last` writes it. Until that
+      tag lands, the bootloader finds an erased reset vector and stays in DFU.
+    """
+    info = parse_gbl(data)
+    allowed = {"header", "application", "program", "end"}
+    if set(info.tags) - allowed:
+        raise FlashError(f"GBL has tags this flasher does not allow: "
+                         f"{', '.join(sorted(set(info.tags) - allowed))}")
+    if struct.unpack_from("<I", data, 12)[0] != 0:
+        raise FlashError("GBL header type is not 0 (plain)")
+    chunks = gbl_prog_chunks(data)
+    if len(chunks) < 2:
+        raise FlashError("GBL does not write its reset vector last (build it with "
+                         "gbl.py create --vector-last)")
+    for addr, body in chunks:
+        if addr < BG22_APP_BASE or addr + len(body) > BG22_FLASH_END:
+            raise FlashError(f"GBL writes 0x{addr:x}-0x{addr + len(body):x}, outside the "
+                             f"application area 0x{BG22_APP_BASE:x}-0x{BG22_FLASH_END:x}")
+    vec_addr, vec = chunks[-1]
+    if vec_addr != BG22_APP_BASE + 4 or len(vec) != 4 or vec == b"\xff" * 4:
+        raise FlashError("GBL does not end with the reset vector on its own (build it with "
+                         "gbl.py create --vector-last)")
+    first = [c for c in chunks[:-1] if c[0] == BG22_APP_BASE]
+    if len(first) != 1 or first[0][1][4:8] != b"\xff" * 4 or len(first[0][1]) < 64:
+        raise FlashError("GBL's image at 0x6000 does not leave the reset vector erased")
+    for addr, body in chunks[:-1]:
+        if addr != BG22_APP_BASE and addr < BG22_APP_BASE + 8 and addr + len(body) > BG22_APP_BASE:
+            raise FlashError("GBL writes over the vector table a second time")
+    return info
+
+
+def flash_efr32bg22(port_path: str, image: bytes, say: Callable[[str], None],
+                    progress: Callable[[int, int], None] = None) -> None:
+    """BGAPI UART DFU: get into the bootloader (enter_bootloader_efr32bg22),
+    dfu_flash_upload the GBL in packets, dfu_flash_upload_finish, dfu_reset(0).
+    The image is checked with check_gbl_efr32bg22 first (cmd_flash does it
+    too). On any refusal the chip is left in DFU; run flash again."""
+    check_gbl_efr32bg22(image)
+    enter_bootloader_efr32bg22(port_path, say)
+    with SerialPort(port_path, 115200) as port:
+        if not bgapi_dfu_ping(port):
+            raise FlashError("the BGAPI UART DFU bootloader does not answer")
+        say("uploading")
+        total = (len(image) + BG22_UPLOAD_CHUNK - 1) // BG22_UPLOAD_CHUNK
+        for i in range(total):
+            chunk = image[i * BG22_UPLOAD_CHUNK:(i + 1) * BG22_UPLOAD_CHUNK]
+            port.write(bgapi_cmd(BGAPI_CLASS_DFU, 0x02, bytes([len(chunk)]) + chunk))
+            rsp = bgapi_wait(port, False, BGAPI_CLASS_DFU, 0x02, 3.0)
+            if rsp is None:
+                raise FlashError(f"no answer to dfu_flash_upload {i + 1}/{total}; "
+                                 "the chip stays in DFU")
+            if rsp[:2] != b"\x00\x00":
+                raise FlashError(f"bootloader rejected the image at packet {i + 1}/{total} "
+                                 f"(0x{struct.unpack_from('<H', rsp)[0]:04x}); the chip stays in DFU")
+            if progress:
+                progress(i + 1, total)
+        port.write(bgapi_cmd(BGAPI_CLASS_DFU, 0x03))
+        rsp = bgapi_wait(port, False, BGAPI_CLASS_DFU, 0x03, 5.0)
+        if rsp is None or rsp[:2] != b"\x00\x00":
+            raise FlashError("dfu_flash_upload_finish did not report success"
+                             + (f" (0x{struct.unpack_from('<H', rsp)[0]:04x})" if rsp else "")
+                             + "; the chip stays in DFU")
+    say("bootloader accepted the image; starting the application")
+    leave_bootloader_efr32bg22(port_path, say)
+
+
 @dataclasses.dataclass
 class Flasher:
     fn: Callable
@@ -1254,6 +1512,13 @@ class Flasher:
 
 
 FLASHERS = {
+    "efr32bg22": Flasher(
+        flash_efr32bg22,
+        "The stock BGAPI NCP on this chip cannot be put back: there is no copy of it. This "
+        "tool gets back into the bootloader from the stock NCP, from a Silicon Labs HCI RCP "
+        "(vendor command 0xFC18) and from firmware built in tools/radio/firmware/efr32bg22 "
+        "(UART-break escape hatch). Any other firmware may leave the chip reachable only "
+        "over SWD."),
     "efr32mg12": Flasher(
         flash_efr32mg12,
         "This tool gets back into the bootloader from the stock Futurehome firmware, from "
@@ -1312,7 +1577,7 @@ def cmd_flash(args, ap) -> int:
     try:
         with open(args.image, "rb") as f:
             image = f.read()
-        info = parse_gbl(image)
+        info = check_gbl_efr32bg22(image) if radio.key == "efr32bg22" else parse_gbl(image)
     except (OSError, FlashError) as e:
         print(f"error: {args.image}: {e}", file=sys.stderr)
         return 2
@@ -1355,7 +1620,7 @@ def cmd_flash(args, ap) -> int:
         flasher.fn(port, image, lambda m: print(m, flush=True), progress)
     except (FlashError, OSError) as e:
         print(f"error: flashing failed: {e}", file=sys.stderr)
-        print("Run 'detect' to see the chip's state; a chip left in the Futurehome "
+        print("Run 'detect' to see the chip's state; a chip left in its "
               "bootloader can be flashed again.", file=sys.stderr)
         return 1
     print(f"Flashed in {time.monotonic() - start:.0f} s.")
@@ -1376,13 +1641,37 @@ def cmd_bootloader(args, ap) -> int:
         print(f"error: {port_path} is in use by {', '.join(users)}; stop it or pass --force",
               file=sys.stderr)
         return 2
+    say = lambda m: print(m, flush=True)  # noqa: E731
     try:
+        if radio.key == "efr32bg22":
+            enter_bootloader_efr32bg22(port_path, say, args.via)
+            print("The chip waits in the bootloader. 'run efr32bg22' starts the application.")
+            return 0
         with SerialPort(port_path, 115200, rts=True) as port:
-            enter_bootloader_efr32mg12(port, lambda m: print(m, flush=True), args.via)
+            enter_bootloader_efr32mg12(port, say, args.via)
     except (FlashError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     print("The chip waits in the bootloader. 'flash' writes an image from here.")
+    return 0
+
+
+def cmd_run(args, ap) -> int:
+    radio = next(r for r in RADIOS if r.key == args.chip)
+    port_path = args.port or radio.find_port()
+    if port_path is None or not os.path.exists(port_path):
+        print(f"error: {radio.chip}: serial port not found", file=sys.stderr)
+        return 2
+    users = [u for u in port_users(port_path) if not u.endswith(f"(pid {os.getpid()})")]
+    if users and not args.force:
+        print(f"error: {port_path} is in use by {', '.join(users)}; stop it or pass --force",
+              file=sys.stderr)
+        return 2
+    try:
+        leave_bootloader_efr32bg22(port_path, lambda m: print(m, flush=True))
+    except (FlashError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1412,18 +1701,27 @@ def main(argv=None) -> int:
     f.add_argument("-v", "--verbose", action="store_true", help="hex dump traffic to stderr")
 
     b = sub.add_parser("bootloader", help="reboot a chip into its bootloader and leave it there")
-    b.add_argument("chip", choices=["efr32mg12"], help="chip to switch")
+    b.add_argument("chip", choices=["efr32bg22", "efr32mg12"], help="chip to switch")
     b.add_argument("--via", choices=["auto", "hatch"], default="auto",
                    help="auto: use what the running firmware offers, falling back to the "
-                        "escape hatch; hatch: PA4 escape hatch with nRESET only")
+                        "escape hatch; hatch: escape hatch with nRESET only (EFR32MG12: "
+                        "PA4 low; EFR32BG22: UART break)")
     b.add_argument("--port", metavar="PATH", help="override the chip's serial port")
     b.add_argument("--force", action="store_true",
                    help="go ahead even if another process has the port open")
     b.add_argument("-v", "--verbose", action="store_true", help="hex dump traffic to stderr")
 
+    r = sub.add_parser("run", help="leave the bootloader and start the application")
+    r.add_argument("chip", choices=["efr32bg22"], help="chip to switch")
+    r.add_argument("--port", metavar="PATH", help="override the chip's serial port")
+    r.add_argument("--force", action="store_true",
+                   help="go ahead even if another process has the port open")
+    r.add_argument("-v", "--verbose", action="store_true", help="hex dump traffic to stderr")
+
     args = ap.parse_args(argv)
     VERBOSE = args.verbose
-    return {"detect": cmd_detect, "flash": cmd_flash, "bootloader": cmd_bootloader}[args.cmd](args, ap)
+    return {"detect": cmd_detect, "flash": cmd_flash, "bootloader": cmd_bootloader,
+            "run": cmd_run}[args.cmd](args, ap)
 
 
 if __name__ == "__main__":
