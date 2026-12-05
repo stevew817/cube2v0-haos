@@ -25,6 +25,20 @@ rm -rf "$WORK"
 mkdir -p "$WORK" "$OUT"
 cp -r "$SRC" "$WORK/proj"
 
+if [ "${BUILD_SYSTEM:-slc}" = make ]; then
+    # Bare-metal project with its own Makefile and linker script; no slc.
+    mkdir -p "$WORK/build"
+    printf '#define BUILD_ID "%s"\n#define BUILD_PART "%s"\n' "${BUILD_ID:-unknown}" "$PART" > "$WORK/build/build_id.h"
+    make -C "$WORK/proj" GSDK="$GSDK" BUILD="$WORK/build" NAME="$NAME" PART="$PART"
+    ELF=$WORK/build/$NAME.out
+    arm-none-eabi-objcopy -O binary "$ELF" "$WORK/$NAME.bin"
+    # shellcheck disable=SC2086 # GBL_ARGS is a list of options
+    python3 /src/gbl.py create $GBL_ARGS "$WORK/$NAME.bin" "$WORK/$NAME.gbl"
+    cp "$WORK/$NAME.gbl" "$ELF" "$WORK/$NAME.bin" "$WORK/build/$NAME.map" "$OUT/"
+    arm-none-eabi-size "$ELF"
+    exit 0
+fi
+
 slc generate \
     --trust-totality \
     --sdk "$GSDK" \
@@ -64,7 +78,8 @@ NVM_BEGIN=$(sym linker_nvm_begin)
 NVM_END=$(sym linker_nvm_end)
 GBLS=$NAME.gbl
 # shellcheck disable=SC2086 # GBL_ARGS is a list of options
-if [ -n "$NVM_BEGIN" ] && [ -n "$NVM_END" ]; then
+# An empty NVM region (begin == end) means the project has no NVM3.
+if [ -n "$NVM_BEGIN" ] && [ -n "$NVM_END" ] && [ "$NVM_BEGIN" != "$NVM_END" ]; then
     python3 /src/gbl.py create $GBL_ARGS --erase "$NVM_BEGIN:$NVM_END" "$WORK/$NAME.bin" "$WORK/$NAME.gbl"
     python3 /src/gbl.py create $GBL_ARGS "$WORK/$NAME.bin" "$WORK/$NAME-keep-nvm3.gbl"
     GBLS="$GBLS $NAME-keep-nvm3.gbl"

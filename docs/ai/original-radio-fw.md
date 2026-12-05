@@ -12,7 +12,9 @@ EFR32BG22 on UART0, `/dev/ttyS0`, 115200 8N1, no RTS/CTS. It speaks Silicon Labs
 | Bootloader | `0x010a0003` (1.10.3) |
 | Hardware | `0x0001` |
 | Version hash | `0xbf5b01a7` |
-| Public address | `4C:5B:B3:08:12:EB` |
+| Public address | `4C:5B:B3:08:12:EB` on one unit, `04:0D:84:xx:xx:xx` on another |
+
+Both units ran the identical image (same version, build and hash). Only the address, which comes from the chip, differs.
 
 `nRESET` is GPIO2_C2, active low, pulled up on the module. Leave it released (input / pull none) except for a short low pulse. Power enable is GPIO2_C1, active high at the module. On the unit that was read the base device tree still owned that line as active-low and held it low, so the module was off until the pin was driven high. It was driven low again after the read.
 
@@ -54,9 +56,77 @@ The Gecko bootloader is the BGAPI UART DFU variant, version 1.10.3. Tried on a h
 | Enter DFU | `system_reset(1)`: `20 01 01 01 01` | `dfu_boot` event `a0 04 00 00 03 00 0a 01` (bootloader `0x010a0003`) |
 | Leave DFU | `dfu_reset(0)`: `20 01 00 00 00` | `system_boot` event of the 2.13.9 application |
 
-The upload itself was not tried. In BGAPI UART DFU it is `dfu_flash_set_address` (`0x00 0x01`), `dfu_flash_upload` (`0x00 0x02`) repeated, `dfu_flash_upload_finish` (`0x00 0x03`), then `dfu_reset(0)`, and the data is a GBL file. Whether this bootloader requires signed or encrypted GBLs is not known.
+In DFU the bootloader answers only the DFU class and `system_reset`. `system_hello` gets no answer. `dfu_flash_set_address(0)` (`20 04 00 01 00 00 00 00`) answers `20 02 00 01 00 00`, so `cube_radio.py` uses it to tell that the bootloader is listening. The stock application answers the same command with `0x0181` (`wrong_state`).
+
+An upload is `dfu_flash_upload` (`0x00 0x02`, payload a length byte and up to 255 bytes of GBL) repeated, then `dfu_flash_upload_finish` (`0x00 0x03`), then `dfu_reset(0)`.
+
+**What the bootloader accepts.** The upload was tried on a hub with GBLs that carry no PROG tag, so nothing was written to flash ([`bg22_probe.py nowrite-gbl`](../../tools/radio/bg22_probe.py)):
+
+| GBL | `dfu_flash_upload` | `dfu_flash_upload_finish` | After `dfu_reset(0)` |
+|---|---|---|---|
+| HEADER_V3 type 0 (plain: unsigned, unencrypted), APPLICATION, END with the right CRC | `0x0000` | `0x0000` | Stock 2.13.9 boots, same hash |
+| The same with the END CRC inverted | `0x0b03` | `0x0b03` | Stock 2.13.9 boots, same hash |
+
+`0x0b03` is BGAPI's image checksum error. So this bootloader:
+- enforces neither signed nor encrypted GBLs, since the parser checks both on the header tag;
+- checks the GBL's CRC, and `finish` answers 0 only for an image that checked out;
+- starts the existing application after a rejected upload.
+
+**No entry pin on PA06.** The host held a UART break on UART0 TX, which keeps the module's PA06 (its UART RX) low. It held it from 0.1 s before an nRESET pulse until 1 s, and then 3 s, after it ([`bg22_probe.py break-reset`](../../tools/radio/bg22_probe.py)). Both times the application booted and answered `system_hello`. If the bootloader has GPIO activation, it is not PA06 low. Whether PA06 reads the break was not seen, because the stock application ignores the pin.
 
 The stock Futurehome software never used this chip. Its udev rules name `ttyS0` `debug-tty`, and no service opens it.
+
+### What the stock rootfs has for this chip
+
+Nothing that programs or drives it. The stock rootfs backup was searched in two ways:
+- **By directory:** `/usr/share/futurehome`, `/var/lib/futurehome`, `/etc/futurehome`, `/opt`, `/root` and the apt cache.
+- **By raw bytes:** the whole image was scanned for GBL headers (`EB 17 A6 03`) and for `BG22`, `EFR32BG`, `BGAPI` and `ncp-empty`.
+
+Every GBL on it is Zigbee:
+- the two `gecko_ncp.gbl` files and a third copy in `zigbee-selftest/firmware/`;
+- the OTA files for Zigbee end devices in `zigbee-ad/ota/`;
+- the images packed inside the cached `zigbee-ad` packages.
+
+The `BG22` byte hits are inside font data. So there is no stock Bluetooth image to flash back.
+
+Other references to the chip or its lines:
+- **udev:** `fh-hardware/cube-2v0/71-internal-ttys.udev.rules` adds the `/dev/futurehome/debug-tty` link to `ttyS0`.
+- **factory-tool:** `/usr/bin/factory-tool` (Go, module `github.com/futurehomeno/FactoryTool`) is the only program that names `/dev/futurehome/debug-tty`. It has a `main.sendSerial` function and no BGAPI or Bluetooth strings, so it writes something out of that port during factory test. What it sends was not worked out.
+- **fh-gpio:** `fh-gpio/hubs/cube-2v0-eu` knows one line, `zigbee-rst` (GPIO 32). Nothing drives the BG22's nRESET or power enable.
+
+### Wiring
+
+From the board support package README and device tree:
+
+| Module pin | SoC line | Notes |
+|---|---|---|
+| PA05 (UART TX) | UART0 RX (SoM pin 57, TP53) | |
+| PA06 (UART RX) | UART0 TX (SoM pin 56, TP54) | |
+| nRESET | GPIO2_C2 (SoM pin 118, TP16, pad `BT_RESET`) | Pulled up on the module |
+| Supply enable | GPIO2_C1 (SoM pin 117) | Active high |
+
+No RTS or CTS is routed from the SoM. No other module pin is known to reach a SoC GPIO; nothing like the EFR32MG12's PA4–GPIO1_A3 link has been found. The Futurehome pin map lists no such line, and neither does the device tree.
+
+### Chip, bootloader and flash, read back from memory
+
+The stock application and the DFU bootloader have no memory read. These values were read on 2026-12-04, from the second unit, after its stock application was replaced (see [updating-to-bluetooth-HCI.md](updating-to-bluetooth-HCI.md)). The bootloader, DEVINFO, user data and the rest of flash were untouched by that.
+
+| Item | Value |
+|------|--------|
+| Part | EFR32BG22C224 (DEVINFO), production revision 26, 512 kB flash, 32 kB RAM. A chip on the board, not a module: the DEVINFO module fields are blank. |
+| EUI-64 | `04:0D:84:FF:FE:..`, derived from the Bluetooth address (EUI-48) |
+| Debug access | Not locked. VSE 0x01010206 reports the debug-port lock not applied, device erase enabled, secure debug disabled. |
+| Crystal trim | None stored. The user-data page's CTUNE token is `0xffff`, and NVM3 holds no token either, so the firmware uses the default. |
+| Bootloader | Gecko bootloader 1.10.3, 0x3308 bytes at 0x0, main table at 0x3054 |
+| Application area | 0x6000-0x58000 (startOfAppSpace / endOfAppSpace) |
+| Bootloader capabilities | `0x001000f0`: bootloader upgrade, GBL, GBL signature, GBL encryption, communication. No enforced signature, encryption or secure boot. |
+| Stock application | 0x6000 to about 0x34a00 (about 190 kB) |
+| NVM3 | 3 pages at 0x50000-0x56000, with page headers and at most one small object |
+| Free | 0x36000-0x50000, and 0x56000-0x80000 (outside the application area) |
+
+The flash dump is in `backup-oem/` and is not in this repository. Its first 8 kB page is lost, because the replacement image was written over it.
+
+**The host UART corrupts long replies.** `/dev/ttyS0` on the hub sometimes corrupts received frames longer than 32 bytes. A few bytes at a 32-byte boundary come back as a copy of the frame's first bytes, and the length stays right. This hit about 40% of 64- and 134-byte frames, and none of 948 frames of 32 bytes. Host-to-chip traffic was not seen to suffer. The stock NCP's events are short, which may be why it never mattered. Anything that reads bulk data from this chip must use short frames or check its data. The cause is the host's UART DMA, not the chip: see [updating-to-bluetooth-HCI.md](updating-to-bluetooth-HCI.md#the-ttys0-receive-corruption).
 
 ## Z-Wave
 
