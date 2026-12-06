@@ -1,8 +1,8 @@
 # Radio firmware tools
 
 `cube_radio.py` identifies which firmware each of the Cube's three radio chips
-is running, and can flash a new image onto the EFR32MG12 through its stock
-bootloader. Flashing the other two chips comes later.
+is running, and can flash a new image onto the EFR32MG12 and the EFR32BG22
+through their stock bootloaders. Flashing the ZGM130S comes later.
 
 | Chip | Port | Firmware it can identify |
 |------|------|--------------------------|
@@ -112,8 +112,69 @@ OpenThread RCP firmware is not handled yet.
 |--------|--------|
 | `--port PATH` | Use another serial port. |
 | `--yes` | Don't ask for confirmation. |
+| `--only-stock` | Flash only a chip that runs its stock firmware or waits in the stock bootloader. Any other firmware is left alone, with exit status 0. A chip that can't be identified, even after a reset, isn't flashed, with exit status 1. |
+| `--nvm3 BACKUP` | Also write an NVM3 backup; see [NVM backups](#nvm-backups). |
 | `--force` | Flash even if the chip looks powered off or the port is in use. |
 | `-v` | Hex dump the traffic to stderr. The XMODEM blocks aren't dumped. |
+
+## NVM backups
+
+`nvm-backup` saves a radio's stored network to a file. Mount the folder it
+writes to without `:ro`:
+
+```bash
+docker run --rm --privileged -v /dev:/dev -v /mnt/data/cube-radio:/w \
+  --entrypoint python3 ghcr.io/home-assistant/aarch64-hassio-supervisor:latest \
+  -u /w/cube_radio.py nvm-backup zgm130s /w/zgm130s-nvm.bin
+```
+
+Both chips are read twice, and the file is only written if the reads match. An
+existing file is never overwritten. The files hold network keys.
+
+- **`zgm130s`** reads the 48 KB NVM through the stock Serial API. It changes
+  nothing on the chip and takes about 2 minutes. `cube_radio.py` can't write it
+  back.
+- **`efr32mg12 OUT --reader cube-nvm-reader.gbl`** saves the NVM3 area, 36 KB at
+  `0xF7000`. No firmware on this chip offers a way to read it, so the command
+  **replaces the firmware** with the small
+  [`nvm-reader`](firmware/efr32mg12/README.md#nvm-reader), which leaves NVM3
+  alone. The reader stays on the chip: flash the firmware you want afterwards.
+  `--only-stock` works as it does for `flash`.
+
+To go back to the stock Zigbee firmware with its data:
+
+```bash
+docker run --rm --privileged -v /dev:/dev -v /mnt/data/cube-radio:/w:ro \
+  --entrypoint python3 ghcr.io/home-assistant/aarch64-hassio-supervisor:latest \
+  -u /w/cube_radio.py flash efr32mg12 /w/gecko_ncp.gbl --nvm3 /w/efr32mg12-nvm3.bin
+```
+
+`--nvm3` refuses a GBL that writes the NVM3 area itself, such as
+`cube-ezsp-ncp.gbl`. Only restore a backup onto the firmware it came from.
+
+What the hub tests covered is in
+[`updating-to-zigbee-EZSP-NCP.md`](../../docs/ai/updating-to-zigbee-EZSP-NCP.md#tested-on-the-hub).
+
+## Automatic flash after a full image flash
+
+`cube2v0-eu-radio-firstboot.service` runs `flash CHIP CHIP.gbl --only-stock` on
+the first boot after a full flash, before `cube2v0-eu-radios.service` and the
+Supervisor start. The EFR32BG22 gets the HCI RCP and the EFR32MG12 the EZSP NCP.
+Before that it runs `nvm-backup` for the ZGM130S and the EFR32MG12.
+
+- **Trigger:** the directory `/mnt/overlay/cube2v0-eu/radio-firstboot-pending`.
+  The build puts it in the overlay partition image. RAUC bundles don't contain
+  that partition, so an OS update never creates it. A device wipe formats the
+  partition without it.
+- **Backups:** `zgm130s-nvm.bin` and `efr32mg12-nvm3.bin` in
+  `/mnt/overlay/cube2v0-eu/radio-backup/`. The EFR32MG12 isn't flashed until its
+  backup exists, except on the fifth boot. An existing backup is never replaced.
+- **Retries:** the directory is removed once every chip is settled. After a
+  failure or power cut it stays, and the next boot tries again, 5 boots in all.
+- **Firmware:** `/usr/lib/cube2v0-eu/radio/CHIP.gbl`, next to `cube_radio.py`.
+  `build.sh` in the repository root compiles what its `RADIO_FIRMWARE` list
+  names. To add a chip, give it a flasher in `cube_radio.py` and add it there.
+- **Log:** `journalctl -u cube2v0-eu-radio-firstboot`
 
 ## Entering the bootloader without flashing
 

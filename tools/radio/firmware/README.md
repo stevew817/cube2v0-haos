@@ -9,6 +9,7 @@ its own subfolder, and each firmware project lives one level below that:
 | Chip | Project | Firmware |
 |---|---|---|
 | EFR32MG12 | [`efr32mg12/ezsp-ncp`](efr32mg12/README.md) | EZSP NCP (UART, RTS/CTS) for ZHA / Zigbee2MQTT |
+| EFR32MG12 | [`efr32mg12/nvm-reader`](efr32mg12/README.md#nvm-reader) | Temporary image that reads out the NVM3 area, for `cube_radio.py nvm-backup` |
 | EFR32BG22 | [`efr32bg22/hci-rcp`](efr32bg22/hci-rcp) | Bluetooth HCI RCP (H4, 115200, no flow control) for BlueZ: `btattach -B /dev/ttyS0 -P h4 -S 115200 -N`. Has the UART-break escape hatch; the controller also enters the bootloader on vendor command `0xFC18`. |
 | ZGM130S | | Not yet. A Z-Wave controller and a wM-Bus receiver are planned. |
 
@@ -111,6 +112,11 @@ Create `CHIP/PROJECT/` containing:
 - its sources;
 - a `build.conf` modelled on
   [`efr32mg12/ezsp-ncp/build.conf`](efr32mg12/ezsp-ncp/build.conf).
+
+A project that doesn't use the SDK's generator sets `BUILD_SYSTEM=make` in its
+`build.conf` and has a `Makefile` instead of a `.slcp`; see
+[`efr32mg12/nvm-reader`](efr32mg12/nvm-reader). Sources that several projects for
+one chip share go in `CHIP/common/`, which is copied into each build.
 
 Put board facts that apply to every firmware for that chip in
 `CHIP/README.md`.

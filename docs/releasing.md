@@ -55,5 +55,7 @@ The data partition is not rewritten.
    `patches/operating-system/`) for kernel / U-Boot / path drift. The overlaid
    `haos-supervisor` replaces Supervisor's version URL; if that string moves,
    the device refuses to start Supervisor until the script is updated.
+   The board's `images-os.cfg` is a copy of the upstream genimage file plus one
+   `exec-post` line. Carry over any upstream change to it.
 
 The local build itself is [Building](building.md).

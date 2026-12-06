@@ -118,6 +118,7 @@ class Bg22Dfu(FakeRadio):
     after that many upload packets (power cut), and a finished upload makes
     the HCI RCP the application."""
 
+    BOOT = StockBgapi.BOOT
     DFU_BOOT = bytes.fromhex("a0 04 00 00 03 00 0a 01")  # captured on the hub
     PAGE = 0x2000
 
@@ -414,6 +415,44 @@ def _pop_fh(buf):
     return f[2] & 0xE0, ((f[2] & 0x1F) << 8) | f[3], f[4:-1]
 
 
+class Mg12WithReader(FuturehomeDfu):
+    """A stock MG12 whose bootloader starts what was uploaded: the NVM reader
+    if the image contains its product id. `flip` damages one byte of the
+    second pass over the NVM3 area."""
+
+    def __init__(self, reader=False, flip=False, **kw):
+        self.reader, self.flip, self.reads = reader, flip, 0
+        self.nvm = bytes((i * 7 + (i >> 8)) & 0xFF for i in range(cr.MG12_NVM3_SIZE))
+        super().__init__(**kw)
+
+    def handle(self):
+        if self.events[-1:] == ["main start"]:
+            self.events.append("started")
+            self.reader = b"cube-nvm-reader" in self.received
+        if self.mode != "app" or not self.reader:
+            return super().handle()
+        f = _pop_fh(self.rx)
+        if f is None:
+            return b""
+        _, sig, p = f
+        if sig == 0x0000:
+            return _fh(0x40, sig, b"\x04")
+        if sig == 0x0002:
+            return _fh(0x40, sig, b"cube\x01\x00")
+        if sig == 0x0006:
+            self.mode, self.reader = "boot", False
+            self.events.append("bootloader")
+            return _fh(0x40, sig, b"\x00") + _fh(0x80, 0x000A, b"\x00") * 3
+        if sig == 0x1F00:
+            addr, n = struct.unpack("<IB", p)
+            self.reads += 1
+            data = bytearray(self.nvm[addr - 0xF7000:addr - 0xF7000 + n])
+            if self.flip and self.reads == 400:
+                data[0] ^= 1
+            return _fh(0x40, sig, b"\x00" + p[:4] + bytes(data))
+        return b""
+
+
 class AshServer:
     """Minimal ASH + EZSP v13 NCP, EmberZNet 7.4.3.0 build 0."""
 
@@ -585,6 +624,34 @@ class RestartedZwave(StockZwave):
             if self.pending:
                 return b""
         return super().handle()
+
+
+class ZwaveNvm(StockZwave):
+    """Stock Z-Wave firmware with FUNC_ID_NVM_BACKUP_RESTORE (0x2E). `short`
+    reports the end of the NVM half-way."""
+
+    def __init__(self, short=False):
+        self.nvm, self.short, self.events = bytes(range(256)) * 3, short, []
+        super().__init__()
+
+    def handle(self):
+        while self.rx and self.rx[0] in (cr.ZW_ACK, cr.ZW_NAK):
+            del self.rx[0]
+        if len(self.rx) < 4 or len(self.rx) < 2 + self.rx[1] or self.rx[3] != 0x2E:
+            return super().handle()
+        op, n, off = struct.unpack_from(">BBH", self.rx, 4)
+        del self.rx[:2 + self.rx[1]]
+        res = bytes(4)
+        if op == 0:
+            self.events.append("open")
+            res = struct.pack(">BBH", 0, 0, len(self.nvm))
+        elif op == 1:
+            data = self.nvm[off:off + n]
+            end = off + n >= len(self.nvm) // (2 if self.short else 1)
+            res = struct.pack(">BBH", 0xFF if end else 0, len(data), off) + data
+        elif op == 3:
+            self.events.append("close")
+        return bytes([cr.ZW_ACK]) + _zw_res(0x2E, res)
 
 
 def _zw_res(func, params):
@@ -1217,6 +1284,167 @@ class Flash(unittest.TestCase):
         self.assertIn("100%", out.getvalue())
         self.assertIn("version 1.15.3", out.getvalue())
         self.assert_received(fake)
+
+    def only_stock(self, fake, chip="efr32mg12", image=None):
+        import io, tempfile
+        real, cr.pulse_reset = cr.pulse_reset, lambda line, low_s=0.05: True
+        out = io.StringIO()
+        with tempfile.NamedTemporaryFile(suffix=".gbl") as f:
+            f.write(image or self.IMAGE)
+            f.flush()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cr.main(["flash", chip, f.name, "--port", fake.path,
+                                  "--force", "--yes", "--only-stock"])
+            finally:
+                cr.pulse_reset = real
+                fake.close()
+        return rc, out.getvalue()
+
+    def test_only_stock_flashes_stock(self):
+        fake = FuturehomeDfu()
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 0, out)
+        self.assert_received(fake)
+
+    def test_only_stock_resumes_in_bootloader(self):
+        fake = FuturehomeDfu(mode="boot")
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 0, out)
+        self.assert_received(fake)
+
+    def test_only_stock_leaves_ncp_alone(self):
+        fake = EzspDfu()
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("left alone", out)
+        self.assertEqual(fake.events, [])
+
+    def test_only_stock_does_not_flash_silent_chip(self):
+        fake = EzspDfu(hung=True)
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not flashed", out)
+        self.assertEqual(fake.events, [])
+
+    def test_only_stock_bg22(self):
+        for kw, events in (({}, True), ({"app": "none", "mode": "dfu"}, True),
+                           ({"app": "hci"}, False)):
+            with self.subTest(**kw):
+                fake = Bg22Dfu(**kw)
+                rc, out = self.only_stock(fake, "efr32bg22", bg22_gbl())
+                self.assertEqual(rc, 0, out)
+                self.assertEqual("Flashed in" in out, events, out)
+                self.assertEqual("left alone" in out, not events, out)
+
+    def test_only_stock_bg22_without_version_is_not_flashed(self):
+        class NoBootEvent(StockBgapi):
+            BOOT = b""
+        fake = NoBootEvent()
+        rc, out = self.only_stock(fake, "efr32bg22", bg22_gbl())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not flashed", out)
+
+
+class NvmBackup(unittest.TestCase):
+    @staticmethod
+    def reader_gbl(addr=0):
+        img = bytearray(gbl.tag(gbl.TAG_HEADER, struct.pack("<II", 0x03000000, 0)))
+        img += gbl.tag(gbl.TAG_APP, bytes(12) + b"cube-nvm-reader\x00")
+        img += gbl.tag(gbl.TAG_PROG, struct.pack("<I", addr) + bytes(5000))
+        img += struct.pack("<II", gbl.TAG_END, 4)
+        return bytes(img) + struct.pack("<I", cr.zlib.crc32(img))
+
+    def backup(self, fake, *extra, image=None, chip="efr32mg12"):
+        """(exit status, output, backup or None)"""
+        import io, tempfile
+        real, cr.pulse_reset = cr.pulse_reset, lambda line, low_s=0.05: True
+        out = io.StringIO()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                path, reader = os.path.join(d, "nvm.bin"), os.path.join(d, "reader.gbl")
+                with open(reader, "wb") as f:
+                    f.write(image or self.reader_gbl())
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cr.main(["nvm-backup", chip, path, "--port", fake.path, "--force",
+                                  "--yes", "--reader", reader, *extra])
+                data = None
+                if os.path.exists(path):
+                    self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                    with open(path, "rb") as f:
+                        data = f.read()
+                self.assertFalse(os.path.exists(path + ".tmp"))
+        finally:
+            cr.pulse_reset = real
+            fake.close()
+        return rc, out.getvalue(), data
+
+    def test_mg12_from_stock(self):
+        fake = Mg12WithReader()
+        rc, out, data = self.backup(fake, "--only-stock")
+        self.assertEqual((rc, data), (0, fake.nvm), out)
+        self.assertEqual(fake.events[0], "bootloader")
+
+    def test_mg12_resumes_with_reader_running(self):
+        fake = Mg12WithReader(reader=True)
+        rc, out, data = self.backup(fake, "--only-stock")
+        self.assertEqual((rc, data), (0, fake.nvm), out)
+        self.assertEqual(fake.events, [])
+
+    def test_mg12_differing_reads_give_no_backup(self):
+        rc, out, data = self.backup(Mg12WithReader(reader=True, flip=True))
+        self.assertEqual((rc, data), (1, None), out)
+        self.assertIn("differ", out)
+
+    def test_mg12_ncp_left_alone(self):
+        fake = EzspDfu()
+        rc, out, data = self.backup(fake, "--only-stock")
+        self.assertEqual((rc, data), (0, None), out)
+        self.assertEqual(fake.events, [])
+
+    def test_mg12_reader_must_not_touch_nvm3(self):
+        fake = Mg12WithReader()
+        rc, out, data = self.backup(fake, image=self.reader_gbl(0xF7000 - 4096))
+        self.assertEqual((rc, data), (2, None), out)
+        self.assertEqual(fake.events, [])
+
+    def test_only_stock_flash_replaces_the_reader(self):
+        import io, tempfile
+        fake = Mg12WithReader(reader=True)
+        out = io.StringIO()
+        with tempfile.NamedTemporaryFile(suffix=".gbl") as f:
+            f.write(Flash.IMAGE)
+            f.flush()
+            try:
+                with contextlib.redirect_stdout(out):
+                    rc = cr.main(["flash", "efr32mg12", f.name, "--port", fake.path,
+                                  "--force", "--yes", "--only-stock"])
+            finally:
+                fake.close()
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(bytes(fake.received[:len(Flash.IMAGE)]), Flash.IMAGE)
+
+    def test_gbl_with_nvm3(self):
+        nvm = bytes(range(256)) * 144
+        tags = gbl.read_tags(cr.gbl_with_nvm3(Flash.IMAGE, nvm))  # checks the CRC
+        self.assertEqual(gbl.prog_chunks(tags),
+                         [(0xF7000, nvm)] + gbl.prog_chunks(gbl.read_tags(Flash.IMAGE)))
+        with self.assertRaises(cr.FlashError):
+            cr.gbl_with_nvm3(Flash.IMAGE, nvm[:-1])
+        with self.assertRaises(cr.FlashError):
+            cr.gbl_with_nvm3(self.reader_gbl(0xF7000), nvm)
+
+    def test_zwave(self):
+        fake = ZwaveNvm()
+        rc, out, data = self.backup(fake, chip="zgm130s")
+        self.assertEqual((rc, data), (0, fake.nvm), out)
+        self.assertEqual(fake.events, ["open", "close"] * 2)
+
+    def test_zwave_short_read_closes_and_fails(self):
+        fake = ZwaveNvm(short=True)
+        rc, out, data = self.backup(fake, chip="zgm130s")
+        self.assertEqual((rc, data), (1, None), out)
+        self.assertEqual(fake.events, ["open", "close"])
 
 
 if __name__ == "__main__":

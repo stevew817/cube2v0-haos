@@ -73,7 +73,7 @@ Switching between stock and the NCP loses the Zigbee network stored on the chip:
 - the NCP's GBL erases NVM3;
 - the stock firmware doesn't pick up a network from the NCP's data.
 
-Back up the network from ZHA or Zigbee2MQTT before switching.
+Back up the network from ZHA or Zigbee2MQTT before switching. For the stock firmware, use `cube_radio.py nvm-backup`, and `flash --nvm3` to go back ([NVM backups](../../tools/radio/README.md#nvm-backups)).
 
 ## Leftover NVM3 data
 
@@ -108,5 +108,8 @@ These apply to a Thread RCP, or to anything else put on this chip:
 | Bootloader → stock 1.15.3 | Stock runs on top of the NCP's NVM3 data |
 | Stock → NCP again, then into the bootloader through the escape hatch | Ping `0x98`; a plain nRESET afterwards starts the NCP |
 | NCP → newer NCP (keep-NVM3 GBL), entered through EZSP from a build with the watchdog on | DFU completed, so the watchdog does not carry over into the bootloader |
+| NVM reader → bootloader with `0x0006`, and through the escape hatch | Ping `0x98` both times |
+| Random 36 KB written to NVM3 with `--nvm3`, read back with the reader | Identical |
+| Stock 1.15.3 → `nvm-backup` → NCP → stock with `--nvm3` → `nvm-backup` | Stock runs. The second backup differs from the first in 2 bytes, which read `FF` in the first. The stock firmware had booted in between. |
 
-Not tested yet: ZHA or Zigbee2MQTT with a real network, and the watchdog firing on a real hang.
+Not tested yet: a stock NVM3 backup that holds a formed Zigbee network (the one above had none), ZHA or Zigbee2MQTT with a real network, and the watchdog firing on a real hang.

@@ -5,7 +5,12 @@
 #
 # The project directory holds one .slcp, its sources, and build.conf, which
 # sets NAME, PART and GBL_ARGS and defines configure(). configure() runs in
-# the generated project and can call set_pins.
+# the generated project and can call set_pins. Files in the chip's common/
+# directory (e.g. efr32mg12/common) are copied next to the project's own
+# sources, so every project of a chip can list them in its .slcp.
+#
+# With BUILD_SYSTEM=make in build.conf, the project is bare metal and brings
+# its own Makefile instead of a .slcp.
 set -eu
 
 PROJECT=${1:?usage: build-in-container.sh CHIP/PROJECT}
@@ -24,6 +29,21 @@ set_pins() {
 rm -rf "$WORK"
 mkdir -p "$WORK" "$OUT"
 cp -r "$SRC" "$WORK/proj"
+if [ -d "$SRC/../common" ]; then
+    cp -r "$SRC/../common/." "$WORK/proj/"
+fi
+
+if [ "${BUILD_SYSTEM:-slc}" = make ]; then
+    mkdir -p "$WORK/build"
+    make -C "$WORK/proj" GSDK="$GSDK" BUILD="$WORK/build" NAME="$NAME" PART="$PART"
+    ELF=$WORK/build/$NAME.out
+    arm-none-eabi-objcopy -O binary "$ELF" "$WORK/$NAME.bin"
+    # shellcheck disable=SC2086 # GBL_ARGS is a list of options
+    python3 /src/gbl.py create $GBL_ARGS "$WORK/$NAME.bin" "$WORK/$NAME.gbl"
+    cp "$WORK/$NAME.gbl" "$ELF" "$WORK/$NAME.bin" "$WORK/build/$NAME.map" "$OUT/"
+    arm-none-eabi-size "$ELF"
+    exit 0
+fi
 
 slc generate \
     --trust-totality \

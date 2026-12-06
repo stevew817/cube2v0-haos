@@ -29,6 +29,10 @@ documented in
 
 ## Radio services at boot
 
+On the first boot after a full flash, `cube2v0-eu-radio-firstboot.service` runs
+before this and replaces the factory radio firmware
+([details](../tools/radio/README.md#automatic-flash-after-a-full-image-flash)).
+
 `cube2v0-eu-radios.service` runs before the Supervisor. It finds out which
 firmware each radio runs, and starts the host services that firmware needs.
 Home Assistant lists Bluetooth adapters when it starts, so the adapter has to

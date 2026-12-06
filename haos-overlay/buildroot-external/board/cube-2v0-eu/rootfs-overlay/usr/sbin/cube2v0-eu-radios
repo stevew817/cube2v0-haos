@@ -127,12 +127,15 @@ mg12_port() {
 # Then Spinel (OpenThread RCP): HDLC-framed PROP_VALUE_GET PROTOCOL_VERSION,
 # answered by PROP_VALUE_IS for the same property. The same order and
 # frames as tools/radio/cube_radio.py.
+# No flow control, although the port is wired for it: firmware that doesn't
+# drive CTS (stock) would leave the request unsent, and closing the port then
+# blocks for 30 s per probe. The replies are short enough to do without.
 detect_efr32mg12() {
     local port=$1 r baud
-    r=$(probe "$port" 115200 crtscts "1a c0 38 bc 7e" 2.5)
+    r=$(probe "$port" 115200 -crtscts "1a c0 38 bc 7e" 2.5)
     if reply_has "$r" "c1 02"; then echo ezsp; return; fi
     for baud in 460800 115200; do
-        r=$(probe "$port" "$baud" crtscts "7e 81 02 01 c5 b2 7e" 0.6)
+        r=$(probe "$port" "$baud" -crtscts "7e 81 02 01 c5 b2 7e" 0.6)
         if reply_has "$r" "81 06 01"; then echo spinel; return; fi
     done
     echo unknown
