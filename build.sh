@@ -20,6 +20,12 @@ OVERLAY_DIR="${ROOT_DIR}/haos-overlay/buildroot-external"
 PATCH_DIR="${ROOT_DIR}/patches/operating-system"
 OUTPUT_DIR="${ROOT_DIR}/output"
 BOARD_TARGET="cube2v0_eu"
+# Radio firmware written on the first boot after a full flash, as
+# CHIP=PROJECT/NAME under tools/radio/firmware/CHIP/.
+RADIO_FIRMWARE=(
+  efr32bg22=hci-rcp/cube-hci-rcp
+  efr32mg12=ezsp-ncp/cube-ezsp-ncp
+)
 
 # True when running inside our builder image. Prefer the env var; also detect
 # /.dockerenv because some entrypoints drop the environment via sudo.
@@ -519,6 +525,40 @@ install_host_ssh_key() {
   chmod 644 "${rootfs}/usr/lib/cube2v0-eu/host-ssh.pub"
 }
 
+# Compile the radio firmware. Runs on the host, since it uses its own Docker
+# image.
+build_radio_firmware() {
+  [[ "${SKIP_BUILD}" -eq 0 ]] || return 0
+  local entry chip path
+  for entry in "${RADIO_FIRMWARE[@]}"; do
+    chip="${entry%%=*}"
+    path="${entry#*=}"
+    log "Building radio firmware ${chip}/${path%/*}"
+    "${ROOT_DIR}/tools/radio/firmware/build.sh" "${chip}/${path%/*}"
+  done
+}
+
+# Copy the radio firmware and flashing tool into this build's rootfs overlay,
+# for /usr/libexec/cube2v0-eu-radio-firstboot.
+install_radio_firmware() {
+  local dest="${OS_DIR}/buildroot-external/board/cube-2v0-eu/rootfs-overlay/usr/lib/cube2v0-eu/radio"
+  local entry chip path gbl
+  mkdir -p "${dest}"
+  cp -f "${ROOT_DIR}/tools/radio/cube_radio.py" "${dest}/cube_radio.py"
+  for entry in "${RADIO_FIRMWARE[@]}"; do
+    chip="${entry%%=*}"
+    path="${entry#*=}"
+    gbl="${ROOT_DIR}/tools/radio/firmware/out/${chip}/${path}.gbl"
+    if [[ ! -f "${gbl}" ]]; then
+      [[ "${SKIP_BUILD}" -eq 0 ]] \
+        || { log "No ${chip} firmware built; leaving it out (--skip-build)"; continue; }
+      die "Missing ${gbl}; on the host, run tools/radio/firmware/build.sh ${chip}/${path%/*}"
+    fi
+    cp -f "${gbl}" "${dest}/${chip}.gbl"
+  done
+  chmod 644 "${dest}"/*
+}
+
 # HAOS Makefile forces O=$(BUILDDIR)/$(O) when O is on the command line, so pass
 # a path relative to operating-system/. Target must be a Docker *named* volume
 # (not a host bind mount): virtiofs/shared folders have sub-second clock skew
@@ -571,6 +611,7 @@ run_inside_container() {
   apply_os_patches
   copy_overlay
   install_host_ssh_key
+  install_radio_firmware
   apply_version_suffix
 
   mkdir -p "${CACHE_DIR}"
@@ -656,6 +697,7 @@ run_on_host_docker() {
   [[ "${uid}" -ne 0 ]] || die "Run as a non-root user (Docker will map your UID into the container)"
 
   mkdir -p "${CACHE_DIR}" "${OUTPUT_DIR}"
+  build_radio_firmware
 
   local host_ca_bundle="${CACHE_DIR}/cube2v0-host-ca-bundle.crt"
   prepare_host_ca_bundle "${host_ca_bundle}"
@@ -725,12 +767,14 @@ run_native_enter() {
   if os_is_dirty && [[ "${FORCE}" -eq 0 ]]; then
     die "operating-system submodule is dirty; pass --force or clean it"
   fi
+  build_radio_firmware
   if [[ "${NO_RESTORE}" -eq 0 ]]; then
     trap restore_os EXIT
   fi
   apply_os_patches
   copy_overlay
   install_host_ssh_key
+  install_radio_firmware
   apply_version_suffix
   if [[ "${CLEAN_BUILD}" -eq 1 ]]; then
     rm -rf "${OS_DIR}/output"

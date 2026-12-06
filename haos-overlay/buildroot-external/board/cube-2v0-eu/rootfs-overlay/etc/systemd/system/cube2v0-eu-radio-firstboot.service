@@ -1,0 +1,19 @@
+[Unit]
+Description=Replace stock radio firmware after a full flash
+# Nothing else may have the radio ports open, and cube2v0-eu-radios has to see
+# the new firmware to start Bluetooth. This is ordering only, so a failure here
+# doesn't keep the others from starting.
+Before=cube2v0-eu-radios.service haos-supervisor.service
+RequiresMountsFor=/mnt/overlay /mnt/data
+ConditionPathIsDirectory=/mnt/overlay/cube2v0-eu/radio-firstboot-pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/cube2v0-eu-radio-firstboot
+# Stopping the docker client leaves the container running.
+ExecStopPost=-/usr/bin/docker rm -f cube2v0-eu-radio-firstboot
+# Includes waiting for Docker. Flashing both chips takes under 2 minutes.
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=multi-user.target

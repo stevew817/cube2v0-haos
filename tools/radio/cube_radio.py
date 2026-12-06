@@ -1596,8 +1596,22 @@ def cmd_flash(args, ap) -> int:
               file=sys.stderr)
         return 2
 
-    before = detect_radio(radio, port, ProbeContext(allow_reset=False), force=True)
+    # An unattended --only-stock run has to identify the chip, so it may reset
+    # a silent one.
+    before = detect_radio(radio, port, ProbeContext(allow_reset=args.only_stock), force=True)
     print("Now on the chip:\n" + format_result(before))
+    if args.only_stock:
+        now = before["detected"]
+        # The stock BG22 NCP gives its version only in the boot event. Without
+        # it, stock can't be told from another BGAPI build.
+        if not now or (now["protocol"] == "bgapi" and not now["version"]):
+            print("error: --only-stock: can't tell what the chip runs; not flashed",
+                  file=sys.stderr)
+            return 1
+        # A BG22 waiting in DFU is what an interrupted upload leaves behind.
+        if not now["stock"] and now["protocol"] != "bgapi-dfu":
+            print("--only-stock: not stock firmware; left alone.")
+            return 0
     print(f"\nWarning: {flasher.warning}")
     if not args.yes:
         if not sys.stdin.isatty():
@@ -1696,6 +1710,9 @@ def main(argv=None) -> int:
     f.add_argument("image", help="GBL file")
     f.add_argument("--port", metavar="PATH", help="override the chip's serial port")
     f.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    f.add_argument("--only-stock", action="store_true",
+                   help="flash only a chip that runs its stock firmware or waits in the stock "
+                        "bootloader; leave any other firmware alone and exit 0")
     f.add_argument("--force", action="store_true",
                    help="flash even if another process has the port open")
     f.add_argument("-v", "--verbose", action="store_true", help="hex dump traffic to stderr")

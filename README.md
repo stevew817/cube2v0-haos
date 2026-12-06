@@ -107,26 +107,33 @@ to settings -> storage, and tell it to move the data partition onto the drive.
 If you don't do this, then it will be impossible to install Zigbee or Z-Wave
 support since the built-in 8GB eMMC is too small to load extra apps.
 
+### Radio firmware
+The hub ships with firmware on its Zigbee and Bluetooth radios that Home
+Assistant can't use. On the first boot after `flash.sh flash`, the hub replaces
+both: an EZSP NCP on the EFR32MG12 (Zigbee), and a Bluetooth HCI controller on
+the EFR32BG22. That takes about two minutes. Don't unplug the hub during it; if
+power does fail, the next boot tries again.
+
+- It only replaces the factory firmware. A chip that already runs something else
+  keeps it, along with its network.
+- OS updates never do this. A hub that got this feature through an OS update can
+  be [flashed by hand](tools/radio/README.md).
+- The Zigbee network that the Futurehome software stored on the chip is erased.
+- `flash.sh backup` doesn't cover the radio chips. The factory Bluetooth firmware
+  can't be put back, but the Futurehome software never used it. The Zigbee
+  firmware can, with the image from your own backup. Do that with the radio
+  tools before `flash.sh restore`, while the hub still runs Home Assistant OS.
+
+### Bluetooth support
+Home Assistant should discover the Bluetooth adapter by itself.
+
 ### Z-Wave support
 When configuring Z-Wave, tell it the Z-Wave radio is on `/dev/ttyS1`.
 
 ### Zigbee support
-The on-board EFR32MG12 radio ships with Futurehome's own Zigbee firmware, which
-ZHA and Zigbee2MQTT can't talk to. Replace it with an EZSP NCP firmware built
-from this repository:
-1. Build the firmware with `tools/radio/firmware/build.sh efr32mg12/ezsp-ncp`.
-2. Flash it with `cube_radio.py flash efr32mg12 cube-ezsp-ncp.gbl`.
-
-The details are in the [radio tools README](tools/radio/README.md). The same
-tool can flash the stock firmware back, assuming you have your own backup to
-extract it from.
-
-Then configure the integration:
+The EFR32MG12 runs an EZSP NCP firmware (see [Radio firmware](#radio-firmware)).
+Configure the integration:
 - **ZHA:** radio type EZSP, port
   `/dev/serial/by-id/<some-string-containing-CP2102N>`, 115200 baud, hardware
   flow control.
 - **Zigbee2MQTT:** `adapter: ember`, `baudrate: 115200`, `rtscts: true`.
-
-Future work is to compile and ship the replacement firmware and flashing tools
-as part of the HAOS image, such that an initial reflash of the hub puts the
-relevant-for-us firmware on the chip by default.

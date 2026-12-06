@@ -1,8 +1,8 @@
 # Radio firmware tools
 
 `cube_radio.py` identifies which firmware each of the Cube's three radio chips
-is running, and can flash a new image onto the EFR32MG12 through its stock
-bootloader. Flashing the other two chips comes later.
+is running, and can flash a new image onto the EFR32MG12 and the EFR32BG22
+through their stock bootloaders. Flashing the ZGM130S comes later.
 
 | Chip | Port | Firmware it can identify |
 |------|------|--------------------------|
@@ -112,8 +112,26 @@ OpenThread RCP firmware is not handled yet.
 |--------|--------|
 | `--port PATH` | Use another serial port. |
 | `--yes` | Don't ask for confirmation. |
+| `--only-stock` | Flash only a chip that runs its stock firmware or waits in the stock bootloader. Any other firmware is left alone, with exit status 0. A chip that can't be identified, even after a reset, isn't flashed, with exit status 1. |
 | `--force` | Flash even if the chip looks powered off or the port is in use. |
 | `-v` | Hex dump the traffic to stderr. The XMODEM blocks aren't dumped. |
+
+## Automatic flash after a full image flash
+
+`cube2v0-eu-radio-firstboot.service` runs `flash CHIP CHIP.gbl --only-stock` on
+the first boot after a full flash, before `cube2v0-eu-radios.service` and the
+Supervisor start. The EFR32BG22 gets the HCI RCP and the EFR32MG12 the EZSP NCP.
+
+- **Trigger:** the directory `/mnt/overlay/cube2v0-eu/radio-firstboot-pending`.
+  The build puts it in the overlay partition image. RAUC bundles don't contain
+  that partition, so an OS update never creates it. A device wipe formats the
+  partition without it.
+- **Retries:** the directory is removed once every chip is settled. After a
+  failure or power cut it stays, and the next boot tries again, 5 boots in all.
+- **Firmware:** `/usr/lib/cube2v0-eu/radio/CHIP.gbl`, next to `cube_radio.py`.
+  `build.sh` in the repository root compiles what its `RADIO_FIRMWARE` list
+  names. To add a chip, give it a flasher in `cube_radio.py` and add it there.
+- **Log:** `journalctl -u cube2v0-eu-radio-firstboot`
 
 ## Entering the bootloader without flashing
 

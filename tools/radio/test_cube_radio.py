@@ -118,6 +118,7 @@ class Bg22Dfu(FakeRadio):
     after that many upload packets (power cut), and a finished upload makes
     the HCI RCP the application."""
 
+    BOOT = StockBgapi.BOOT
     DFU_BOOT = bytes.fromhex("a0 04 00 00 03 00 0a 01")  # captured on the hub
     PAGE = 0x2000
 
@@ -1217,6 +1218,66 @@ class Flash(unittest.TestCase):
         self.assertIn("100%", out.getvalue())
         self.assertIn("version 1.15.3", out.getvalue())
         self.assert_received(fake)
+
+    def only_stock(self, fake, chip="efr32mg12", image=None):
+        import io, tempfile
+        real, cr.pulse_reset = cr.pulse_reset, lambda line, low_s=0.05: True
+        out = io.StringIO()
+        with tempfile.NamedTemporaryFile(suffix=".gbl") as f:
+            f.write(image or self.IMAGE)
+            f.flush()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cr.main(["flash", chip, f.name, "--port", fake.path,
+                                  "--force", "--yes", "--only-stock"])
+            finally:
+                cr.pulse_reset = real
+                fake.close()
+        return rc, out.getvalue()
+
+    def test_only_stock_flashes_stock(self):
+        fake = FuturehomeDfu()
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 0, out)
+        self.assert_received(fake)
+
+    def test_only_stock_resumes_in_bootloader(self):
+        fake = FuturehomeDfu(mode="boot")
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 0, out)
+        self.assert_received(fake)
+
+    def test_only_stock_leaves_ncp_alone(self):
+        fake = EzspDfu()
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("left alone", out)
+        self.assertEqual(fake.events, [])
+
+    def test_only_stock_does_not_flash_silent_chip(self):
+        fake = EzspDfu(hung=True)
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not flashed", out)
+        self.assertEqual(fake.events, [])
+
+    def test_only_stock_bg22(self):
+        for kw, events in (({}, True), ({"app": "none", "mode": "dfu"}, True),
+                           ({"app": "hci"}, False)):
+            with self.subTest(**kw):
+                fake = Bg22Dfu(**kw)
+                rc, out = self.only_stock(fake, "efr32bg22", bg22_gbl())
+                self.assertEqual(rc, 0, out)
+                self.assertEqual("Flashed in" in out, events, out)
+                self.assertEqual("left alone" in out, not events, out)
+
+    def test_only_stock_bg22_without_version_is_not_flashed(self):
+        class NoBootEvent(StockBgapi):
+            BOOT = b""
+        fake = NoBootEvent()
+        rc, out = self.only_stock(fake, "efr32bg22", bg22_gbl())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not flashed", out)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,71 @@
+#!/bin/sh
+# Replace stock radio firmware on the first boot after a full flash.
+#
+# The disk image's overlay partition holds the marker directory below; RAUC
+# bundles don't, so OS updates never trigger this. Each CHIP.gbl shipped in
+# the image is written to its chip only if that chip still runs its stock
+# firmware, or was left in its bootloader by an interrupted run.
+#
+# The marker goes away once every chip is settled. A failure is retried on the
+# next boot, MAX_BOOTS times in all.
+set -u
+
+PENDING=/mnt/overlay/cube2v0-eu/radio-firstboot-pending
+RADIO_DIR=/usr/lib/cube2v0-eu/radio
+IMAGE=ghcr.io/home-assistant/aarch64-hassio-supervisor:latest
+CONTAINER=cube2v0-eu-radio-firstboot
+MAX_BOOTS=5
+
+[ -d "${PENDING}" ] || exit 0
+
+# Started here and not ordered in the unit: cube2v0-eu-radios.service waits for
+# this unit, and would then wait for Docker on every boot.
+systemctl start docker.service || exit 1
+
+boots=$(cat "${PENDING}/boots" 2>/dev/null)
+case "${boots}" in
+    ''|*[!0-9]*) boots=0 ;;
+esac
+if [ "${boots}" -ge "${MAX_BOOTS}" ]; then
+    echo "[ERROR] Radio firmware not settled after ${MAX_BOOTS} boots, giving up. See tools/radio/README.md."
+    rm -rf "${PENDING}"
+    exit 1
+fi
+# Without a working counter there is no retry limit, so don't start.
+echo $((boots + 1)) > "${PENDING}/boots" || exit 1
+sync
+
+# The EFR32MG12 sits behind a USB serial bridge, which may still be enumerating.
+i=0
+while [ "${i}" -lt 30 ] && ! ls /dev/serial/by-id/*CP210* > /dev/null 2>&1; do
+    sleep 1
+    i=$((i + 1))
+done
+
+failed=0
+for gbl in "${RADIO_DIR}"/*.gbl; do
+    [ -f "${gbl}" ] || continue
+    chip=$(basename "${gbl}" .gbl)
+    [ -e "${PENDING}/${chip}.done" ] && continue
+
+    echo "[INFO] ${chip}: checking for stock firmware"
+    docker rm -f "${CONTAINER}" > /dev/null 2>&1
+    # The host has no Python. The Supervisor image is on the data partition
+    # from the start, so this needs no network.
+    if docker run --rm --name "${CONTAINER}" --pull never --network none \
+            --privileged -v /dev:/dev -v "${RADIO_DIR}:/w:ro" \
+            --entrypoint python3 "${IMAGE}" \
+            -u /w/cube_radio.py flash "${chip}" "/w/${chip}.gbl" --only-stock --yes; then
+        touch "${PENDING}/${chip}.done"
+        sync
+    else
+        echo "[ERROR] ${chip}: not settled, will retry on the next boot"
+        failed=1
+    fi
+done
+
+if [ "${failed}" -eq 0 ]; then
+    rm -rf "${PENDING}"
+    sync
+fi
+exit "${failed}"

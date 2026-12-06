@@ -15,6 +15,9 @@ What `flash.sh` does is [Flashing](flashing.md). `./flash.sh flash` with no
 
 - Docker (Linux or macOS Docker Desktop)
 - Enough disk for a Buildroot build (tens of GB) and a download cache
+- About 6 GB more for the radio firmware toolchain image. `build.sh` compiles the
+  [radio firmware](../tools/radio/firmware/README.md) the image ships before it
+  starts the HAOS build
 - On Linux: load the `loop` module (`sudo modprobe loop`) so image assembly works
 - For flashing: a working install of `rkdeveloptool` on PATH
 
