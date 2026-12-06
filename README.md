@@ -111,14 +111,23 @@ support since the built-in 8GB eMMC is too small to load extra apps.
 The hub ships with firmware on its Zigbee and Bluetooth radios that Home
 Assistant can't use. On the first boot after `flash.sh flash`, the hub replaces
 both: an EZSP NCP on the EFR32MG12 (Zigbee), and a Bluetooth HCI controller on
-the EFR32BG22. That takes about two minutes. Don't unplug the hub during it; if
+the EFR32BG22. Before that, it backs up the Zigbee and Z-Wave radios' stored
+networks. Together that takes about five minutes. Don't unplug the hub during it; if
 power does fail, the next boot tries again.
 
 - It only replaces the factory firmware. A chip that already runs something else
   keeps it, along with its network.
 - OS updates never do this. A hub that got this feature through an OS update can
   be [flashed by hand](tools/radio/README.md).
-- The Zigbee network that the Futurehome software stored on the chip is erased.
+- The Zigbee network that the Futurehome software stored on the chip is erased,
+  after it has been backed up. If the backup fails on five boots in a row, the
+  Zigbee radio is flashed without one.
+- The Z-Wave radio keeps its firmware and its network.
+- The backups are in `/mnt/overlay/cube2v0-eu/radio-backup/` on the hub. OS
+  updates leave them alone, but a device wipe or another `flash.sh flash` deletes
+  them, and Home Assistant's own backups don't include them. Copy them off the
+  hub, and keep them private: they hold the networks' keys. See
+  [NVM backups](tools/radio/README.md#nvm-backups).
 - `flash.sh backup` doesn't cover the radio chips. The factory Bluetooth firmware
   can't be put back, but the Futurehome software never used it. The Zigbee
   firmware can, with the image from your own backup. Do that with the radio

@@ -8,6 +8,9 @@
     cube_radio.py flash efr32bg22 IMAGE.gbl [--yes] [-v]
     cube_radio.py bootloader efr32bg22 [--via auto|hatch] [-v]
     cube_radio.py run efr32bg22 [-v]
+    cube_radio.py nvm-backup zgm130s OUT.bin [-v]
+    cube_radio.py nvm-backup efr32mg12 OUT.bin --reader cube-nvm-reader.gbl [--yes] [-v]
+    cube_radio.py flash efr32mg12 STOCK.gbl --nvm3 BACKUP.bin [--yes] [-v]
 
 Each chip is probed with the protocols it could plausibly be speaking, one at a
 time, stopping at the first that answers:
@@ -35,6 +38,7 @@ import contextlib
 import dataclasses
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -43,6 +47,7 @@ import struct
 import sys
 import termios
 import time
+import zlib
 from typing import Callable, Optional
 
 VERBOSE = False
@@ -454,8 +459,9 @@ def fh_read(port: SerialPort, deadline: float):
             return None
 
 
-def fh_request(port: SerialPort, sig: int, timeout: float = 1.0) -> Optional[bytes]:
-    port.write(fh_frame(sig))
+def fh_request(port: SerialPort, sig: int, timeout: float = 1.0,
+               payload: bytes = b"") -> Optional[bytes]:
+    port.write(fh_frame(sig, payload))
     deadline = time.monotonic() + timeout
     while True:
         f = fh_read(port, deadline)
@@ -477,6 +483,11 @@ def probe_futurehome(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]
     det = Detection("futurehome", "Futurehome Zigbee coordinator (proprietary)")
     det.details["ping_status"] = f"0x{ping[0]:02x}" if ping else "empty"
     ver = fh_request(port, 0x0002)
+    if ver and ver[:4] == b"cube":
+        # Our NVM reader (firmware/efr32mg12/nvm-reader) talks like the stock
+        # firmware, so anything that can flash a stock chip can replace it.
+        return Detection("cube-nvm-reader", "Cube NVM reader (temporary, no Zigbee)",
+                         f"{ver[4]}.{ver[5]}")
     if ver and len(ver) >= 6:
         det.version = f"{ver[3]}.{ver[4]}.{ver[5]}"
         det.details["version_payload"] = ver.hex(" ")
@@ -704,10 +715,11 @@ def zw_frame(func: int, params: bytes = b"") -> bytes:
     return bytes([ZW_SOF]) + body + bytes([csum])
 
 
-def zw_request(port: SerialPort, func: int, timeout: float = 1.6) -> Optional[bytes]:
+def zw_request(port: SerialPort, func: int, timeout: float = 1.6,
+               params: bytes = b"") -> Optional[bytes]:
     """Send a request, ACK the response, and return its parameters."""
     for _attempt in range(3):
-        port.write(zw_frame(func))
+        port.write(zw_frame(func, params))
         deadline = time.monotonic() + timeout
         can = False
         while True:
@@ -1074,8 +1086,6 @@ class GblInfo:
 
 def parse_gbl(data: bytes) -> GblInfo:
     """Walk the tags of a Gecko bootloader image and check its CRC-32."""
-    import zlib
-
     tags, off, app_version = [], 0, None
     while True:
         if off + 8 > len(data):
@@ -1505,6 +1515,127 @@ def flash_efr32bg22(port_path: str, image: bytes, say: Callable[[str], None],
     leave_bootloader_efr32bg22(port_path, say)
 
 
+# --------------------------------------------------------------------------
+# NVM backup
+# --------------------------------------------------------------------------
+
+ZW_FUNC_NVM_BACKUP_RESTORE = 0x2E
+ZW_NVM_OPEN, ZW_NVM_READ, ZW_NVM_CLOSE = 0, 1, 3
+ZW_NVM_CHUNK = 32
+
+
+def zw_nvm_backup(port: SerialPort) -> bytes:
+    """Read the controller's whole NVM (network, nodes, keys) with
+    FUNC_ID_NVM_BACKUP_RESTORE (0x2E), as zw_programmer -r does. The radio
+    is off between open and close; close is always sent."""
+    def nvm(op: int, length: int = 0, offset: int = 0) -> bytes:
+        r = zw_request(port, ZW_FUNC_NVM_BACKUP_RESTORE, timeout=2.0,
+                       params=bytes([op, length]) + struct.pack(">H", offset))
+        if r is None or len(r) < 4:
+            raise FlashError(f"NVM backup: no answer to operation {op} at offset {offset}")
+        return r
+
+    port.write(bytes([ZW_ACK]))  # settle a frame the module may be waiting on
+    r = nvm(ZW_NVM_OPEN)
+    if r[0] != 0:
+        raise FlashError(f"NVM backup: open failed with status 0x{r[0]:02x}")
+    size = struct.unpack_from(">H", r, 2)[0]
+    data = bytearray()
+    try:
+        while len(data) < size:
+            r = nvm(ZW_NVM_READ, min(ZW_NVM_CHUNK, size - len(data)), len(data))
+            if r[0] not in (0x00, 0xFF):  # 0xFF: end of file
+                raise FlashError(f"NVM backup: read at {len(data)} failed with status 0x{r[0]:02x}")
+            data += r[4:4 + r[1]]
+            if r[0] == 0xFF or not r[1]:
+                break
+    finally:
+        nvm(ZW_NVM_CLOSE)
+    if not size or len(data) != size:
+        raise FlashError(f"NVM backup: got {len(data)} of {size} bytes")
+    return bytes(data)
+
+
+# The EFR32MG12's NVM3 area, the same in the stock firmware and our NCP
+# (docs/ai/updating-to-zigbee-EZSP-NCP.md, "Leftover NVM3 data").
+MG12_NVM3_START, MG12_NVM3_END = 0xF7000, 0x100000
+MG12_NVM3_SIZE = MG12_NVM3_END - MG12_NVM3_START
+MG12_NVM3_PAGE = 0x800
+MG12_READER_READ = 0x1F00
+MG12_READER_CHUNK = 128
+
+
+def mg12_nvm_read(port: SerialPort) -> bytes:
+    """Read the NVM3 area through our NVM reader firmware."""
+    data = bytearray()
+    for addr in range(MG12_NVM3_START, MG12_NVM3_END, MG12_READER_CHUNK):
+        want = b"\x00" + struct.pack("<I", addr)
+        for _attempt in range(3):
+            r = fh_request(port, MG12_READER_READ,
+                           payload=struct.pack("<IB", addr, MG12_READER_CHUNK))
+            if r and r[:5] == want and len(r) == 5 + MG12_READER_CHUNK:
+                break
+        else:
+            raise FlashError(f"the NVM reader did not answer a read at 0x{addr:x}")
+        data += r[5:]
+    return bytes(data)
+
+
+def read_twice(read: Callable[[], bytes]) -> bytes:
+    """The 8-bit frame checksums can miss an error, so read everything twice."""
+    first, second = read(), read()
+    if first != second:
+        raise FlashError("two reads of the NVM differ")
+    return first
+
+
+def check_gbl_mg12_nvm_reader(image: bytes) -> None:
+    """A GBL that touches NVM3 would destroy what it is meant to save."""
+    parse_gbl(image)
+    for addr, body in gbl_prog_chunks(image):
+        if addr + len(body) > MG12_NVM3_START:
+            raise FlashError(f"this GBL writes up to 0x{addr + len(body):x}, into the NVM3 area")
+    if b"cube-nvm-reader\x00" not in image:
+        raise FlashError("not the NVM reader (firmware/efr32mg12/nvm-reader)")
+
+
+def gbl_with_nvm3(image: bytes, nvm3: bytes) -> bytes:
+    """`image` plus a PROG tag that writes an NVM3 backup. The bootloader
+    erases each page before it writes it. NVM3 goes first, so an interrupted
+    upload never leaves an application running on half of it."""
+    info = parse_gbl(image)
+    if len(nvm3) != MG12_NVM3_SIZE:
+        raise FlashError(f"an EFR32MG12 NVM3 backup is {MG12_NVM3_SIZE} bytes, not {len(nvm3)}")
+    chunks = gbl_prog_chunks(image)
+    plain = {"header", "application", "program", "erase-program", "end"}
+    if set(info.tags) - plain or not chunks or any(addr + len(body) > MG12_NVM3_START for addr, body in chunks):
+        raise FlashError("--nvm3 needs a plain, unsigned GBL that leaves the NVM3 area alone")
+    off = 0
+    while GBL_TAG_NAMES.get(struct.unpack_from("<I", image, off)[0]) not in GBL_PROG_TAGS:
+        off += 8 + struct.unpack_from("<I", image, off + 4)[0]
+    prog = struct.pack("<III", 0xFE0101FE, 4 + len(nvm3), MG12_NVM3_START) + nvm3
+    out = image[:off] + prog + image[off:-4]
+    return out + struct.pack("<I", zlib.crc32(out))
+
+
+def write_private(path: str, data: bytes) -> None:
+    """Write a new file readable by its owner only, complete or not at all."""
+    tmp = path + ".tmp"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, path)
+    d = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+
+
 @dataclasses.dataclass
 class Flasher:
     fn: Callable
@@ -1577,6 +1708,11 @@ def cmd_flash(args, ap) -> int:
     try:
         with open(args.image, "rb") as f:
             image = f.read()
+        if args.nvm3:
+            if radio.key != "efr32mg12":
+                raise FlashError("--nvm3 is for the efr32mg12 only")
+            with open(args.nvm3, "rb") as f:
+                image = gbl_with_nvm3(image, f.read())
         info = check_gbl_efr32bg22(image) if radio.key == "efr32bg22" else parse_gbl(image)
     except (OSError, FlashError) as e:
         print(f"error: {args.image}: {e}", file=sys.stderr)
@@ -1608,8 +1744,9 @@ def cmd_flash(args, ap) -> int:
             print("error: --only-stock: can't tell what the chip runs; not flashed",
                   file=sys.stderr)
             return 1
-        # A BG22 waiting in DFU is what an interrupted upload leaves behind.
-        if not now["stock"] and now["protocol"] != "bgapi-dfu":
+        # A BG22 waiting in DFU is what an interrupted upload leaves behind,
+        # and the NVM reader is what nvm-backup leaves on the MG12.
+        if not now["stock"] and now["protocol"] not in ("bgapi-dfu", "cube-nvm-reader"):
             print("--only-stock: not stock firmware; left alone.")
             return 0
     print(f"\nWarning: {flasher.warning}")
@@ -1689,6 +1826,74 @@ def cmd_run(args, ap) -> int:
     return 0
 
 
+def cmd_nvm_backup(args, ap) -> int:
+    radio = next(r for r in RADIOS if r.key == args.chip)
+    reader = None
+    if radio.key == "efr32mg12":
+        if not args.reader:
+            ap.error("nvm-backup efr32mg12 needs --reader cube-nvm-reader.gbl")
+        try:
+            with open(args.reader, "rb") as f:
+                reader = f.read()
+            check_gbl_mg12_nvm_reader(reader)
+        except (OSError, FlashError) as e:
+            print(f"error: {args.reader}: {e}", file=sys.stderr)
+            return 2
+    if os.path.exists(args.out):
+        print(f"error: {args.out} exists; not overwriting it", file=sys.stderr)
+        return 2
+    port_path = args.port or radio.find_port()
+    if port_path is None or not os.path.exists(port_path):
+        print(f"error: {radio.chip}: serial port not found", file=sys.stderr)
+        return 2
+    users = [u for u in port_users(port_path) if not u.endswith(f"(pid {os.getpid()})")]
+    if users and not args.force:
+        print(f"error: {port_path} is in use by {', '.join(users)}; stop it or pass --force",
+              file=sys.stderr)
+        return 2
+
+    say = lambda m: print(m, flush=True)  # noqa: E731
+    try:
+        if reader is None:
+            with SerialPort(port_path, 115200) as port:
+                data = read_twice(lambda: zw_nvm_backup(port))
+        else:
+            before = detect_radio(radio, port_path, ProbeContext(), force=True)
+            say("Now on the chip:\n" + format_result(before))
+            now = before["detected"]
+            if not now:
+                raise FlashError("can't tell what the chip runs; not touched")
+            if now["protocol"] != "cube-nvm-reader":
+                if args.only_stock and not now["stock"]:
+                    say("--only-stock: not stock firmware; left alone, no backup made.")
+                    return 0
+                if not args.yes:
+                    if not sys.stdin.isatty():
+                        print("error: not a terminal; pass --yes to flash the NVM reader "
+                              "without asking", file=sys.stderr)
+                        return 2
+                    if input("This replaces the chip's firmware with the NVM reader. Flash the "
+                             "firmware you want afterwards. Type 'yes': ").strip() != "yes":
+                        print("Nothing done.")
+                        return 1
+                flash_efr32mg12(port_path, reader, say)
+            with SerialPort(port_path, 115200, rts=True) as port:
+                ver = fh_request_retry(port, 0x0002)
+                if not ver or ver[:4] != b"cube":
+                    raise FlashError("the NVM reader does not answer")
+                say("reading NVM3")
+                data = read_twice(lambda: mg12_nvm_read(port))
+        write_private(args.out, data)
+    except (FlashError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(f"Wrote {len(data)} bytes to {args.out}, SHA-256 {hashlib.sha256(data).hexdigest()}")
+    if data == b"\xff" * len(data):
+        print("The NVM is empty.")
+    print("It holds the network's keys: keep it private.")
+    return 0
+
+
 def main(argv=None) -> int:
     global VERBOSE
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -1717,6 +1922,24 @@ def main(argv=None) -> int:
                    help="flash even if another process has the port open")
     f.add_argument("-v", "--verbose", action="store_true", help="hex dump traffic to stderr")
 
+    f.add_argument("--nvm3", metavar="BACKUP",
+                   help="also write this NVM3 backup, made with nvm-backup (efr32mg12)")
+
+    n = sub.add_parser("nvm-backup", help="save a chip's NVM (its network and keys) to a file")
+    n.add_argument("chip", choices=["efr32mg12", "zgm130s"], help="chip to read")
+    n.add_argument("out", help="file to write; must not exist")
+    n.add_argument("--reader", metavar="GBL",
+                   help="NVM reader firmware to put on the efr32mg12; it stays there until "
+                        "another firmware is flashed")
+    n.add_argument("--only-stock", action="store_true",
+                   help="efr32mg12: leave a chip that runs other than stock firmware alone "
+                        "and exit 0 without a backup")
+    n.add_argument("--port", metavar="PATH", help="override the chip's serial port")
+    n.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    n.add_argument("--force", action="store_true",
+                   help="go ahead even if another process has the port open")
+    n.add_argument("-v", "--verbose", action="store_true", help="hex dump traffic to stderr")
+
     b = sub.add_parser("bootloader", help="reboot a chip into its bootloader and leave it there")
     b.add_argument("chip", choices=["efr32bg22", "efr32mg12"], help="chip to switch")
     b.add_argument("--via", choices=["auto", "hatch"], default="auto",
@@ -1738,7 +1961,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     VERBOSE = args.verbose
     return {"detect": cmd_detect, "flash": cmd_flash, "bootloader": cmd_bootloader,
-            "run": cmd_run}[args.cmd](args, ap)
+            "run": cmd_run, "nvm-backup": cmd_nvm_backup}[args.cmd](args, ap)
 
 
 if __name__ == "__main__":

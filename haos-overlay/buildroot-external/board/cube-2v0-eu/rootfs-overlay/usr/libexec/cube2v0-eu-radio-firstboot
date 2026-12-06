@@ -1,16 +1,22 @@
 #!/bin/sh
-# Replace stock radio firmware on the first boot after a full flash.
+# Back up the NVM of the Zigbee and Z-Wave radios, and replace stock radio
+# firmware, on the first boot after a full flash.
 #
 # The disk image's overlay partition holds the marker directory below; RAUC
 # bundles don't, so OS updates never trigger this. Each CHIP.gbl shipped in
 # the image is written to its chip only if that chip still runs its stock
 # firmware, or was left in its bootloader by an interrupted run.
 #
+# The backups go to the overlay partition, which OS updates leave alone. The
+# EFR32MG12's new firmware erases its NVM, so it waits for the backup, until
+# the last boot that is allowed to try.
+#
 # The marker goes away once every chip is settled. A failure is retried on the
 # next boot, MAX_BOOTS times in all.
 set -u
 
 PENDING=/mnt/overlay/cube2v0-eu/radio-firstboot-pending
+BACKUP=/mnt/overlay/cube2v0-eu/radio-backup
 RADIO_DIR=/usr/lib/cube2v0-eu/radio
 IMAGE=ghcr.io/home-assistant/aarch64-hassio-supervisor:latest
 CONTAINER=cube2v0-eu-radio-firstboot
@@ -42,20 +48,54 @@ while [ "${i}" -lt 30 ] && ! ls /dev/serial/by-id/*CP210* > /dev/null 2>&1; do
     i=$((i + 1))
 done
 
+mkdir -p "${BACKUP}"
+chmod 700 "${BACKUP}"
+
+# The host has no Python. The Supervisor image is on the data partition from
+# the start, so this needs no network.
+cube_radio() {
+    docker rm -f "${CONTAINER}" > /dev/null 2>&1
+    docker run --rm --name "${CONTAINER}" --pull never --network none \
+        --privileged -v /dev:/dev -v "${RADIO_DIR}:/w:ro" -v "${BACKUP}:/backup" \
+        --entrypoint python3 "${IMAGE}" -u /w/cube_radio.py "$@"
+}
+
 failed=0
+
+# Reads only: the Z-Wave firmware stays as it is.
+if [ ! -e "${BACKUP}/zgm130s-nvm.bin" ]; then
+    echo "[INFO] zgm130s: backing up the NVM"
+    if ! cube_radio nvm-backup zgm130s /backup/zgm130s-nvm.bin; then
+        echo "[ERROR] zgm130s: no NVM backup"
+        failed=1
+    fi
+fi
+
+# Once this backup exists it is never taken again: after an interrupted flash
+# of the new firmware, the chip's NVM may already be erased.
+mg12_ready=1
+if [ ! -e "${PENDING}/efr32mg12.done" ] && [ ! -e "${BACKUP}/efr32mg12-nvm3.bin" ]; then
+    echo "[INFO] efr32mg12: backing up the NVM"
+    if ! cube_radio nvm-backup efr32mg12 /backup/efr32mg12-nvm3.bin \
+            --reader /w/nvm-reader/efr32mg12.gbl --only-stock --yes; then
+        if [ "$((boots + 1))" -lt "${MAX_BOOTS}" ]; then
+            echo "[ERROR] efr32mg12: no NVM backup, will retry on the next boot"
+            mg12_ready=0
+            failed=1
+        else
+            echo "[ERROR] efr32mg12: no NVM backup after ${MAX_BOOTS} boots, flashing without one"
+        fi
+    fi
+fi
+
 for gbl in "${RADIO_DIR}"/*.gbl; do
     [ -f "${gbl}" ] || continue
     chip=$(basename "${gbl}" .gbl)
     [ -e "${PENDING}/${chip}.done" ] && continue
+    [ "${chip}" = efr32mg12 ] && [ "${mg12_ready}" -eq 0 ] && continue
 
     echo "[INFO] ${chip}: checking for stock firmware"
-    docker rm -f "${CONTAINER}" > /dev/null 2>&1
-    # The host has no Python. The Supervisor image is on the data partition
-    # from the start, so this needs no network.
-    if docker run --rm --name "${CONTAINER}" --pull never --network none \
-            --privileged -v /dev:/dev -v "${RADIO_DIR}:/w:ro" \
-            --entrypoint python3 "${IMAGE}" \
-            -u /w/cube_radio.py flash "${chip}" "/w/${chip}.gbl" --only-stock --yes; then
+    if cube_radio flash "${chip}" "/w/${chip}.gbl" --only-stock --yes; then
         touch "${PENDING}/${chip}.done"
         sync
     else

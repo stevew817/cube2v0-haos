@@ -20,11 +20,13 @@ OVERLAY_DIR="${ROOT_DIR}/haos-overlay/buildroot-external"
 PATCH_DIR="${ROOT_DIR}/patches/operating-system"
 OUTPUT_DIR="${ROOT_DIR}/output"
 BOARD_TARGET="cube2v0_eu"
-# Radio firmware written on the first boot after a full flash, as
-# CHIP=PROJECT/NAME under tools/radio/firmware/CHIP/.
+# Radio firmware for the first boot after a full flash, as
+# CHIP/PROJECT/NAME=FILE: the project under tools/radio/firmware, and the file
+# in /usr/lib/cube2v0-eu/radio. Each CHIP.gbl there is written to its chip.
 RADIO_FIRMWARE=(
-  efr32bg22=hci-rcp/cube-hci-rcp
-  efr32mg12=ezsp-ncp/cube-ezsp-ncp
+  efr32bg22/hci-rcp/cube-hci-rcp=efr32bg22.gbl
+  efr32mg12/ezsp-ncp/cube-ezsp-ncp=efr32mg12.gbl
+  efr32mg12/nvm-reader/cube-nvm-reader=nvm-reader/efr32mg12.gbl
 )
 
 # True when running inside our builder image. Prefer the env var; also detect
@@ -529,12 +531,12 @@ install_host_ssh_key() {
 # image.
 build_radio_firmware() {
   [[ "${SKIP_BUILD}" -eq 0 ]] || return 0
-  local entry chip path
+  local entry project
   for entry in "${RADIO_FIRMWARE[@]}"; do
-    chip="${entry%%=*}"
-    path="${entry#*=}"
-    log "Building radio firmware ${chip}/${path%/*}"
-    "${ROOT_DIR}/tools/radio/firmware/build.sh" "${chip}/${path%/*}"
+    project="${entry%%=*}"
+    project="${project%/*}"
+    log "Building radio firmware ${project}"
+    "${ROOT_DIR}/tools/radio/firmware/build.sh" "${project}"
   done
 }
 
@@ -542,21 +544,20 @@ build_radio_firmware() {
 # for /usr/libexec/cube2v0-eu-radio-firstboot.
 install_radio_firmware() {
   local dest="${OS_DIR}/buildroot-external/board/cube-2v0-eu/rootfs-overlay/usr/lib/cube2v0-eu/radio"
-  local entry chip path gbl
+  local entry path gbl
   mkdir -p "${dest}"
-  cp -f "${ROOT_DIR}/tools/radio/cube_radio.py" "${dest}/cube_radio.py"
+  install -m 644 "${ROOT_DIR}/tools/radio/cube_radio.py" "${dest}/cube_radio.py"
   for entry in "${RADIO_FIRMWARE[@]}"; do
-    chip="${entry%%=*}"
-    path="${entry#*=}"
-    gbl="${ROOT_DIR}/tools/radio/firmware/out/${chip}/${path}.gbl"
+    path="${entry%%=*}"
+    gbl="${ROOT_DIR}/tools/radio/firmware/out/${path}.gbl"
     if [[ ! -f "${gbl}" ]]; then
       [[ "${SKIP_BUILD}" -eq 0 ]] \
-        || { log "No ${chip} firmware built; leaving it out (--skip-build)"; continue; }
-      die "Missing ${gbl}; on the host, run tools/radio/firmware/build.sh ${chip}/${path%/*}"
+        || { log "${path%/*} not built; leaving it out (--skip-build)"; continue; }
+      die "Missing ${gbl}; on the host, run tools/radio/firmware/build.sh ${path%/*}"
     fi
-    cp -f "${gbl}" "${dest}/${chip}.gbl"
+    mkdir -p "$(dirname "${dest}/${entry#*=}")"
+    install -m 644 "${gbl}" "${dest}/${entry#*=}"
   done
-  chmod 644 "${dest}"/*
 }
 
 # HAOS Makefile forces O=$(BUILDDIR)/$(O) when O is on the command line, so pass
