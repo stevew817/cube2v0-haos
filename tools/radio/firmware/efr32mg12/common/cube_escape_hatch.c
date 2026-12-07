@@ -9,7 +9,7 @@
 // To use it: drive GPIO1_A3 low, pulse nRESET, keep GPIO1_A3 low for about
 // 2 s, release it, then talk to the Futurehome bootloader (ping answers 0x98).
 //
-// main() calls this before sl_system_init(). The first image ran it after
+// main() calls this before sl_system_init(). The first NCP image ran it after
 // sl_system_init(), hung inside it, and could only be recovered over SWD
 // (docs/ai/updating-to-zigbee-EZSP-NCP.md, "Leftover NVM3 data"). So this runs on
 // the reset clock (HFRCO, 19 MHz) and uses nothing but the GPIO registers and

@@ -40,12 +40,13 @@ So every way in goes through the running firmware, which writes that word and re
 |---|---|
 | Stock | Command `0x0006` (`SoC Booloader start`) |
 | EZSP NCP | EZSP `launchStandaloneBootloader` (`0x008F`) with mode 1. Gecko SDK 4.4 answers success to mode 0 but only resets for a nonzero mode. The command also checks that a bootloader with the COMMUNICATION capability is present, and this one has it. |
-| Our NCP, hung or silent | The PA4 escape hatch |
+| Our OpenThread RCP | Spinel `RESET` with type `BOOTLOADER` (3), at 460800 baud. See [updating-to-thread-RCP.md](updating-to-thread-RCP.md). |
+| Our NCP or RCP, hung or silent | The PA4 escape hatch |
 | Erased or invalid application | Already in the bootloader |
 
-**The escape hatch.** PA4 is wired to the SoC's GPIO1_A3, and to nothing else. The NCP's `main()` checks it before any initialisation ([`cube_escape_hatch.c`](../../tools/radio/firmware/efr32mg12/ezsp-ncp/cube_escape_hatch.c)):
+**The escape hatch.** PA4 is wired to the SoC's GPIO1_A3, and to nothing else. The `main()` of every firmware we build for this chip checks it before any initialisation ([`cube_escape_hatch.c`](../../tools/radio/firmware/efr32mg12/common/cube_escape_hatch.c)):
 1. It enables PA4 with a pull-up and waits 2 ms.
-2. If PA4 is high, which it is whenever the host leaves GPIO1_A3 alone, the NCP boots normally.
+2. If PA4 is high, which it is whenever the host leaves GPIO1_A3 alone, the firmware boots normally.
 3. If PA4 stays low for 50 ms, it calls `bootloader_rebootAndInstall()`.
 
 To use it from the host:
@@ -56,7 +57,7 @@ To use it from the host:
 
 **In the bootloader**, ping answers `0x98`. Command `0x0009` starts the application, and so does a plain nRESET pulse, since a pin reset is not a bootload request.
 
-`cube_radio.py` tries these in order: the stock command, then EZSP, then the escape hatch. `cube_radio.py bootloader efr32mg12 [--via hatch]` enters the bootloader without flashing. See the [radio tools README](../../tools/radio/README.md).
+`cube_radio.py` tries these in order: the stock command, then EZSP, then Spinel, then the escape hatch. `cube_radio.py bootloader efr32mg12 [--via hatch]` enters the bootloader without flashing. See the [radio tools README](../../tools/radio/README.md).
 
 ## Switching
 
@@ -89,7 +90,7 @@ The stock firmware copes with the NCP's NVM3 data in the other direction, so its
 
 ## Requirements for any other MG12 firmware
 
-These apply to a Thread RCP, or to anything else put on this chip:
+These apply to anything else put on this chip. The OpenThread RCP ([updating-to-thread-RCP.md](updating-to-thread-RCP.md)) follows them:
 - **Check the escape hatch first.** Check PA4 as the first thing in `main()`, using only registers and a busy-wait, before any SDK initialisation. Prove it on hardware early.
 - **Answer the firmware's own bootloader request.** Handle it, for example an EZSP or Spinel bootloader reset, with `bootloader_rebootAndInstall()` or the equivalent reset cause.
 - **Build the GBL with `gbl.py create`.** Use `--erase` over the firmware's NVM3 range.

@@ -56,6 +56,11 @@ configuration:
   # The stock firmware runs the DC-DC in low-noise mode (EMU_PWRCFG = DCDCTODVDD).
   - name: SL_DEVICE_INIT_DCDC_ENABLE
     value: 1
+  # The PA runs from the 3.3 V rail: PAVDD measured 3.34 V with the chip's ADC
+  # (tools/radio/firmware/efr32mg12/README.md). Same as the SDK default; set
+  # here because the stock firmware assumed 1.8 V.
+  - name: SL_RAIL_UTIL_PA_VOLTAGE_MV
+    value: 3300
   - name: SL_RAIL_UTIL_PTI_MODE
     value: RAIL_PTI_MODE_DISABLED
   - name: SL_CLI_MAX_INPUT_ARGUMENTS

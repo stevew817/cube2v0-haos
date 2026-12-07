@@ -14,4 +14,5 @@ Under this folder resides the technical documentation.
 | [Investigating a radio's firmware](ai/radio-fw-investigation-method.md) | How the MG12's stock firmware and DFU path were worked out safely; the method for the BG22 and ZGM130S |
 | [Stock radio firmware](ai/original-radio-fw.md) | Protocols, bootloaders and update paths of the stock radio firmware |
 | [Switching the EFR32MG12 to an EZSP NCP](ai/updating-to-zigbee-EZSP-NCP.md) | Crossflashing between stock and the EZSP NCP: images, bootloader entry, NVM3, requirements for other firmware, what was tested |
+| [Switching the EFR32MG12 to an OpenThread RCP](ai/updating-to-thread-RCP.md) | The Thread RCP for the OpenThread Border Router add-on: image, bootloader entry over Spinel, switching, what was tested |
 | [Recovering the EFR32MG12 over SWD](ai/mg12-swd-recovery.md) | Wiring, backup, finding where firmware hangs, and writing stock 1.15.3 back with a probe |

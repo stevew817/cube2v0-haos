@@ -72,6 +72,7 @@ class SerialPort:
 
     def __init__(self, path: str, baud: int, rts: bool = False):
         self.path = path
+        self.baud = baud
         self.name = os.path.basename(path)
         self.buf = bytearray()
         self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -96,6 +97,17 @@ class SerialPort:
             os.close(self.fd)
             raise
         log(f"open {path} @ {baud}{' RTS' if rts else ''}")
+
+    def set_baud(self, baud: int) -> None:
+        """Switch speed on the open port, dropping anything received so far."""
+        if baud == self.baud:
+            return
+        attrs = termios.tcgetattr(self.fd)
+        attrs[4] = attrs[5] = _BAUD[baud]
+        termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+        self.baud = baud
+        self.flush_input()
+        log(f"{self.name} now @ {baud}")
 
     def _modem_bits(self, op: int, bits: int) -> None:
         try:
@@ -592,6 +604,9 @@ def probe_ezsp(port: SerialPort, ctx: ProbeContext) -> Optional[Detection]:
 # --------------------------------------------------------------------------
 
 HDLC_RESERVED = frozenset({0x7E, 0x7D, 0x11, 0x13, 0xF8})
+SPINEL_BAUDS = [460800, 115200]  # OTBR add-on default first
+SPINEL_CMD_RESET = 0x01
+SPINEL_RESET_BOOTLOADER = 0x03
 SPINEL_CMD_PROP_VALUE_GET = 0x02
 SPINEL_CMD_PROP_VALUE_IS = 0x06
 SPINEL_PROP_PROTOCOL_VERSION = 0x01
@@ -871,7 +886,7 @@ RADIOS = [
           find_cp2102,
           [Probe("Futurehome", [115200], probe_futurehome),
            Probe("EZSP", [115200], probe_ezsp),
-           Probe("Spinel", [460800, 115200], probe_spinel),
+           Probe("Spinel", SPINEL_BAUDS, probe_spinel),
            Probe("Gecko bootloader", [115200], probe_gecko_bootloader)],
           reset_line=MG12_RESET_LINE,
           rts=True),
@@ -1156,6 +1171,28 @@ def ezsp_launch_bootloader(port: SerialPort) -> Optional[bool]:
     return True
 
 
+def spinel_reset_to_bootloader(port: SerialPort) -> bool:
+    """Ask an OpenThread RCP to reboot into the bootloader: Spinel RESET with
+    type BOOTLOADER, which our RCP answers with bootloader_rebootAndInstall().
+    Tries each Spinel baud rate and leaves the port at the speed it had. False
+    if no RCP answers. An RCP built without bootloader support just restarts,
+    and the caller's ping then finds no bootloader."""
+    baud = port.baud
+    try:
+        for b in SPINEL_BAUDS:
+            port.set_baud(b)
+            if spinel_get(port, SPINEL_PROP_PROTOCOL_VERSION, 1) is None:
+                continue
+            port.write(hdlc_frame(bytes([0x82, SPINEL_CMD_RESET, SPINEL_RESET_BOOTLOADER])))
+            # tcdrain() only empties the kernel's buffer; let the bridge's FIFO
+            # go out at this speed before switching back.
+            time.sleep(0.1)
+            return True
+        return False
+    finally:
+        port.set_baud(baud)
+
+
 HATCH_LEAD_S = 0.1   # PA4 low before nRESET
 HATCH_HOLD_S = 2.0   # PA4 low after nRESET: bootloader + system init + 50 ms check
 
@@ -1181,8 +1218,9 @@ def enter_bootloader_efr32mg12(port: SerialPort, say: Callable[[str], None],
     """Get the chip into the Futurehome bootloader, or raise FlashError.
 
     auto:  whatever the running firmware offers: the stock application's
-           "SoC Booloader start" (0x0006), or EZSP launchStandaloneBootloader;
-           the PA4 escape hatch if neither answers.
+           "SoC Booloader start" (0x0006), EZSP launchStandaloneBootloader,
+           or Spinel RESET to the bootloader; the PA4 escape hatch if none
+           of them gets the chip there.
     hatch: the PA4 escape hatch straight away.
     """
     ping = None
@@ -1199,12 +1237,15 @@ def enter_bootloader_efr32mg12(port: SerialPort, say: Callable[[str], None],
         elif ping is None and ezsp_launch_bootloader(port):
             say("EZSP NCP running; it accepted launchStandaloneBootloader")
             ping = _fh_await_bootloader(port)
+        elif ping is None and spinel_reset_to_bootloader(port):
+            say("OpenThread RCP running; sent Spinel RESET to the bootloader")
+            ping = _fh_await_bootloader(port)
         elif ping is not None:
             raise FlashError(f"unexpected ping status from the Futurehome firmware: {ping.hex()}")
     if ping is None:
         say("trying the escape hatch: PA4 held low across an nRESET pulse")
         if not escape_hatch(MG12_RESET_LINE, MG12_HATCH_LINE):
-            raise FlashError("the chip runs neither the Futurehome firmware nor an EZSP NCP, "
+            raise FlashError("no Futurehome firmware, EZSP NCP or OpenThread RCP answered, "
                              "and nRESET and PA4 could not be driven for the escape hatch "
                              "(needs a privileged container)")
         ping = _fh_await_bootloader(port)
@@ -1257,7 +1298,8 @@ FLASHERS = {
     "efr32mg12": Flasher(
         flash_efr32mg12,
         "This tool gets back into the bootloader from the stock Futurehome firmware, from "
-        "any EZSP NCP (launchStandaloneBootloader), and from firmware built in "
+        "any EZSP NCP (launchStandaloneBootloader), from an OpenThread RCP built with "
+        "bootloader support (Spinel RESET), and from firmware built in "
         "tools/radio/firmware/efr32mg12 (PA4 escape hatch). Any other firmware may leave "
         "the chip reachable only over SWD."),
 }
