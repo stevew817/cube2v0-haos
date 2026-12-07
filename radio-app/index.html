@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cube Radios</title>
+<style>
+  :root { color-scheme: light dark; --card: #fff; --bg: #f3f4f6; --line: #d5d8dd; --text: #1c1f23; --dim: #5b6470; --accent: #0277a8; --bad: #b3261e; }
+  @media (prefers-color-scheme: dark) { :root { --card: #1d2024; --bg: #111315; --line: #3a3f46; --text: #e7e9ec; --dim: #a2aab5; --accent: #4db6e2; --bad: #ff8a80; } }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; padding: 20px 16px; max-width: 640px; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  html { background: var(--bg); }
+  h1 { font-size: 22px; margin: 0 0 16px; }
+  h2 { font-size: 17px; margin: 0; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  .dim { color: var(--dim); font-size: 14px; overflow-wrap: anywhere; }
+  .option { display: flex; gap: 12px; align-items: center; justify-content: space-between; border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+  .current { font-weight: 600; }
+  button { font: inherit; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--accent); background: none; color: var(--accent); cursor: pointer; white-space: nowrap; }
+  button:disabled { opacity: .45; cursor: default; }
+  .failed { color: var(--bad); }
+  pre { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow-y: auto; }
+  dialog { max-width: 420px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--text); }
+  dialog div { display: flex; gap: 8px; justify-content: flex-end; }
+</style>
+<h1>Cube Radios</h1>
+<section id="job" role="status" hidden>
+  <strong id="message"></strong>
+  <details><summary class="dim">Log</summary><pre id="log"></pre></details>
+</section>
+<main id="radios"><p class="dim">Asking the hub…</p></main>
+<dialog id="confirm">
+  <p id="question"></p>
+  <div><button id="no">Cancel</button><button id="yes"></button></div>
+</dialog>
+<script>
+const CHIPS = { efr32mg12: "Zigbee / Thread radio", efr32bg22: "Bluetooth radio", zgm130s: "Z-Wave radio" };
+const $ = id => document.getElementById(id);
+let drawn = "", problem = "", asked = 0;
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Request failed (" + r.status + ")");
+}
+
+function ask(action, option) {
+  $("question").textContent = action === "set"
+    ? "Switch this radio to " + option.title + "? This erases any network stored on it: devices paired with it must be paired again, unless you restore a backup made in ZHA or Zigbee2MQTT. Don't unplug the hub while it runs."
+    : "Write the " + option.title + " firmware again, in the version this OS release includes? The stored network is kept. Don't unplug the hub while it runs.";
+  $("yes").textContent = action === "set" ? "Erase and switch" : "Update";
+  $("yes").onclick = async () => {
+    $("confirm").close();
+    asked = Date.now();
+    problem = "";
+    drawn = "";
+    try { await post("api/switch", { action, firmware: option.name }); }
+    catch (e) { problem = e.message; asked = 0; }
+    poll();
+  };
+  $("confirm").showModal();
+}
+$("no").onclick = () => $("confirm").close();
+
+function draw(s) {
+  // After a click, the buttons stay off until the hub's job shows up.
+  const waiting = Date.now() - asked < 5000;
+  const busy = waiting || (s.job && s.job.state === "running");
+  const key = JSON.stringify([s, problem, busy]);
+  if (key === drawn) return;
+  drawn = key;
+  const message = problem || (s.job && s.job.message);
+  $("job").hidden = !message;
+  $("message").textContent = message || "";
+  $("message").className = problem || (s.job && s.job.state === "failed") ? "failed" : "";
+  $("log").textContent = s.log.join("\n");
+  $("radios").replaceChildren(...s.radios.map(r => {
+    const box = document.createElement("section");
+    box.append(el("h2", CHIPS[r.chip] || r.chip));
+    const known = r.options.some(o => o.current);
+    box.append(el("div", (known ? "" : "Firmware: " + r.firmware + ". ") + "Port: " + (r.port || "unknown"), "dim"));
+    for (const o of r.options) {
+      const row = el("div", "", "option"), text = document.createElement("div");
+      text.append(el("div", o.title + (o.current ? " (running)" : ""), o.current ? "current" : ""), el("div", o.settings, "dim"));
+      const b = el("button", o.current ? "Update" : "Switch");
+      b.disabled = busy;
+      b.onclick = () => ask(o.current ? "update" : "set", o);
+      row.append(text, b);
+      box.append(row);
+    }
+    return box;
+  }));
+}
+
+async function poll() {
+  try {
+    const r = await fetch("api/status");
+    const s = await r.json();
+    if (r.ok) draw(s);
+    else $("radios").replaceChildren(el("p", problem || s.error, "dim"));
+  } catch (e) { /* the next poll tries again */ }
+}
+
+post("api/refresh", {}).catch(e => { problem = e.message; }).then(poll);
+setInterval(poll, 1500);
+</script>
+</html>

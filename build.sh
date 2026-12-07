@@ -20,12 +20,15 @@ OVERLAY_DIR="${ROOT_DIR}/haos-overlay/buildroot-external"
 PATCH_DIR="${ROOT_DIR}/patches/operating-system"
 OUTPUT_DIR="${ROOT_DIR}/output"
 BOARD_TARGET="cube2v0_eu"
-# Radio firmware for the first boot after a full flash, as
-# CHIP/PROJECT/NAME=FILE: the project under tools/radio/firmware, and the file
-# in /usr/lib/cube2v0-eu/radio. Each CHIP.gbl there is written to its chip.
+# Radio firmware in the image, as CHIP/PROJECT/NAME=FILE: the project under
+# tools/radio/firmware, and the file in /usr/lib/cube2v0-eu/radio. Each CHIP.gbl
+# there is written to its chip on the first boot after a full flash, so firmware
+# that is only for cube-radio (see the catalog there) goes in switch/.
 RADIO_FIRMWARE=(
   efr32bg22/hci-rcp/cube-hci-rcp=efr32bg22.gbl
   efr32mg12/ezsp-ncp/cube-ezsp-ncp=efr32mg12.gbl
+  efr32mg12/ezsp-ncp/cube-ezsp-ncp-keep-nvm3=switch/efr32mg12-zigbee-update.gbl
+  efr32mg12/ot-rcp/cube-ot-rcp=switch/efr32mg12-thread.gbl
   efr32mg12/nvm-reader/cube-nvm-reader=nvm-reader/efr32mg12.gbl
 )
 
@@ -529,17 +532,20 @@ install_host_ssh_key() {
 # image.
 build_radio_firmware() {
   [[ "${SKIP_BUILD}" -eq 0 ]] || return 0
-  local entry project
+  local entry project built=" "
   for entry in "${RADIO_FIRMWARE[@]}"; do
     project="${entry%%=*}"
     project="${project%/*}"
+    # One build can supply several files.
+    [[ "${built}" != *" ${project} "* ]] || continue
+    built+="${project} "
     log "Building radio firmware ${project}"
     "${ROOT_DIR}/tools/radio/firmware/build.sh" "${project}"
   done
 }
 
 # Copy the radio firmware and flashing tool into this build's rootfs overlay,
-# for /usr/libexec/cube2v0-eu-radio-firstboot.
+# for /usr/libexec/cube2v0-eu-radio-firstboot and /usr/sbin/cube-radio.
 install_radio_firmware() {
   local dest="${OS_DIR}/buildroot-external/board/cube-2v0-eu/rootfs-overlay/usr/lib/cube2v0-eu/radio"
   local entry path gbl
@@ -556,6 +562,14 @@ install_radio_firmware() {
     mkdir -p "$(dirname "${dest}/${entry#*=}")"
     install -m 644 "${gbl}" "${dest}/${entry#*=}"
   done
+}
+
+# Copy the radio app's store listing into this build's rootfs overlay, for
+# /usr/libexec/cube2v0-eu-apps. Its container comes from GHCR.
+install_radio_app() {
+  local dest="${OS_DIR}/buildroot-external/board/cube-2v0-eu/rootfs-overlay/usr/lib/cube2v0-eu/apps/cube_radio"
+  mkdir -p "${dest}"
+  install -m 644 "${ROOT_DIR}/radio-app/config.yaml" "${ROOT_DIR}/radio-app/DOCS.md" "${dest}/"
 }
 
 # HAOS Makefile forces O=$(BUILDDIR)/$(O) when O is on the command line, so pass
@@ -611,6 +625,7 @@ run_inside_container() {
   copy_overlay
   install_host_ssh_key
   install_radio_firmware
+  install_radio_app
   apply_version_suffix
 
   mkdir -p "${CACHE_DIR}"
@@ -774,6 +789,7 @@ run_native_enter() {
   copy_overlay
   install_host_ssh_key
   install_radio_firmware
+  install_radio_app
   apply_version_suffix
   if [[ "${CLEAN_BUILD}" -eq 1 ]]; then
     rm -rf "${OS_DIR}/output"

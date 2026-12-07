@@ -1,0 +1,25 @@
+#!/bin/sh
+# List this image's Home Assistant apps under "Local apps", by copying them to
+# the Supervisor's folder on the data partition. Runs on every boot, so an OS
+# update also updates the listing. Only our own subfolders are replaced.
+set -eu
+
+SRC=${CUBE_APPS_ROOT:-}/usr/lib/cube2v0-eu/apps
+SUPERVISOR=${CUBE_APPS_ROOT:-}/mnt/data/supervisor
+DEST=$SUPERVISOR/apps/local
+
+# An older Supervisor keeps local apps in addons/local. A newer one renames
+# that folder when it starts, but only while apps/local doesn't exist: creating
+# it here would orphan the user's own apps. The next boot gets it.
+if [ -d "$SUPERVISOR/addons/local" ] && [ ! -d "$DEST" ]; then
+    echo "[INFO] Supervisor has not moved to apps/local yet, skipping"
+    exit 0
+fi
+
+mkdir -p "$DEST"
+for app in "$SRC"/*/; do
+    [ -d "$app" ] || continue
+    name=$(basename "$app")
+    rm -rf "${DEST:?}/$name"
+    cp -R "$app" "$DEST/$name"
+done

@@ -179,6 +179,27 @@ Before that it runs `nvm-backup` for the ZGM130S and the EFR32MG12.
   names. To add a chip, give it a flasher in `cube_radio.py` and add it there.
 - **Log:** `journalctl -u cube2v0-eu-radio-firstboot`
 
+## Switching on an installed hub
+
+`/usr/sbin/cube-radio` switches a radio to a firmware shipped in the OS image.
+The [Cube Radios app](../../radio-app/README.md) starts the same script through
+`cube2v0-eu-radio-switch@REQUEST.service`, where `REQUEST` is `status`,
+`set:FIRMWARE` or `update:FIRMWARE`.
+
+| Command | Effect |
+|---|---|
+| `cube-radio` | Shows each radio, its firmware and the alternatives |
+| `cube-radio set FIRMWARE` | Switches to `zigbee`, `thread` or `bluetooth`. Erases the network stored on the chip. |
+| `cube-radio update FIRMWARE` | Writes this image's build of the firmware the chip already runs, and keeps its network. Refuses if the chip runs something else. |
+
+- It refuses while another process has the port open, and names the container.
+- Stock Zigbee firmware is backed up first, as on the first boot.
+  `--no-backup` skips that.
+- **Adding a firmware:** add the image to `RADIO_FIRMWARE` in `build.sh`, under
+  `switch/`, and a line to
+  `/usr/lib/cube2v0-eu/radio/catalog` in the rootfs overlay.
+- **Log:** `journalctl -u 'cube2v0-eu-radio-switch@*'`
+
 ## Entering the bootloader without flashing
 
 ```bash
@@ -253,6 +274,7 @@ Replacement firmware is built from source in [`firmware/`](firmware/README.md).
 
 ```bash
 python3 tools/radio/test_cube_radio.py
+python3 tools/radio/test_cube_radio_switch.py   # cube-radio; needs busybox and jq
 ```
 
 The tests run offline. They check the framing against bytes captured from the

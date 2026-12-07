@@ -1,0 +1,12 @@
+[Unit]
+Description=Radio firmware request %i
+Documentation=file:///usr/sbin/cube-radio
+After=docker.service cube2v0-eu-radio-firstboot.service cube2v0-eu-radios.service
+# The app asks for the status each time its page opens.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/cube-radio service %i
+# A factory Zigbee radio is backed up first, which takes a few minutes.
+TimeoutStartSec=15min

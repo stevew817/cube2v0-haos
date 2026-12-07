@@ -1,0 +1,328 @@
+#!/bin/sh
+# Switch the Cube-2v0-EU's radios between the firmwares shipped in this image.
+#
+#   cube-radio                                      show radios and firmware
+#   cube-radio set FIRMWARE [--yes] [--no-backup]   switch a radio to FIRMWARE
+#   cube-radio update FIRMWARE [--yes]              write this image's build of
+#                                                   the firmware it already runs
+#   cube-radio service REQUEST                      (from the systemd unit)
+#
+# `set` erases the network stored on the chip. `update` keeps it, and refuses
+# if the chip doesn't run FIRMWARE. FIRMWARE is a name from
+# /usr/lib/cube2v0-eu/radio/catalog.
+#
+# The Cube Radios app (radio-app/ in the repository) starts
+# cube2v0-eu-radio-switch@REQUEST.service over D-Bus, where REQUEST is status,
+# set:FIRMWARE or update:FIRMWARE. The answer is status.json in the app's data
+# folder, rewritten as the work proceeds.
+#
+# Plain POSIX sh plus `local`: the host's shell is BusyBox ash.
+set -u
+
+ROOT=${CUBE_RADIO_ROOT:-}    # for the tests
+RADIO_DIR=$ROOT/usr/lib/cube2v0-eu/radio
+CATALOG=$RADIO_DIR/catalog
+BACKUP=$ROOT/mnt/overlay/cube2v0-eu/radio-backup
+STATE_DIR=$ROOT/run/cube2v0-eu
+APP_DATA=$ROOT/mnt/data/supervisor/apps/data/local_cube_radio
+IMAGE=ghcr.io/home-assistant/aarch64-hassio-supervisor:latest
+CONTAINER=cube2v0-eu-radio-switch
+
+RADIOS=$STATE_DIR/radios        # written by cube2v0-eu-radios
+JOB=$STATE_DIR/switch-job.json  # the last or current job
+LOG=$STATE_DIR/switch.log
+LOCK=$STATE_DIR/switch.lock
+
+FW="" CHIP="" DETECTED="" SET_IMAGE="" UPDATE_IMAGE="" TITLE="" SETTINGS=""
+ACTION="" JOB_OPEN=0
+
+# --------------------------------------------------------------------------
+# Status
+# --------------------------------------------------------------------------
+
+# The catalog without comments, or the one line for firmware $1.
+catalog() {
+    if [ $# -eq 0 ]; then
+        grep -v '^#' "$CATALOG"
+    else
+        awk -F'|' -v n="$1" '!/^#/ && $1 == n' "$CATALOG"
+    fi
+}
+
+status_json() {
+    local radios="" job=null
+    [ -r "$RADIOS" ] && radios=$(cat "$RADIOS")
+    [ -s "$JOB" ] && job=$(cat "$JOB")
+    # A killed run can't close its own job.
+    if ! locked && [ "$(echo "$job" | jq -r '.state?')" = running ]; then
+        job=$(echo "$job" | jq '.state = "failed" | .message = "Interrupted. Try again."')
+    fi
+    jq -n --arg radios "$radios" --arg catalog "$(catalog)" --argjson job "$job" \
+        --arg log "$(tail -n 60 "$LOG" 2>/dev/null)" '
+        ($radios | split("\n") | map(select(. != "") | split(" ")
+            | {key: .[0], value: {port: .[1], firmware: .[2]}}) | from_entries) as $now
+        | ($catalog | split("\n") | map(select(. != "") | split("|")
+            | {name: .[0], chip: .[1], detected: .[2], title: .[5], settings: .[6]})) as $fw
+        | {radios: ($fw | group_by(.chip) | map(.[0].chip as $chip | {
+              chip: $chip,
+              port: ($now[$chip].port // null),
+              firmware: ($now[$chip].firmware // "unknown"),
+              options: map({name, title, settings,
+                            current: (.detected == $now[$chip].firmware)})})),
+           job: $job,
+           log: ($log | split("\n") | map(select(. != "")))}'
+}
+
+# True while a set or update runs (in another process, or in this one).
+locked() {
+    [ "$JOB_OPEN" -eq 1 ] && return 0
+    ( flock -n 8 ) 8>"$LOCK" && return 1
+    return 0
+}
+
+# Hand the status to the app, if it is installed.
+publish() {
+    [ -d "$APP_DATA" ] || return 0
+    status_json > "$APP_DATA/.status.$$" && mv "$APP_DATA/.status.$$" "$APP_DATA/status.json"
+}
+
+# job STATE MESSAGE
+job() {
+    jq -n --arg state "$1" --arg message "$2" --arg action "$ACTION" --arg firmware "$FW" \
+        '{state: $state, message: $message, action: $action, firmware: $firmware}' \
+        > "$JOB.new" && mv "$JOB.new" "$JOB"
+    publish
+}
+
+say() {
+    echo "$*"
+    echo "$*" >> "$LOG"
+}
+
+step() {
+    say "$*"
+    job running "$*"
+}
+
+# fail MESSAGE: end the job, or just complain if there is none yet.
+fail() {
+    if [ "$JOB_OPEN" -eq 1 ]; then
+        say "error: $*"
+        job failed "$*"
+        JOB_OPEN=0
+    else
+        echo "error: $*" >&2
+    fi
+    exit 1
+}
+
+# --------------------------------------------------------------------------
+# Radios
+# --------------------------------------------------------------------------
+
+# load_firmware NAME: fill in FW, CHIP, ... from the catalog.
+load_firmware() {
+    local line
+    line=$(catalog "$1")
+    [ -n "$line" ] || return 1
+    IFS='|' read -r FW CHIP DETECTED SET_IMAGE UPDATE_IMAGE TITLE SETTINGS <<EOF
+$line
+EOF
+}
+
+radio_port() {
+    local p
+    case "$1" in
+        efr32bg22) echo "$ROOT/dev/ttyS0" ;;
+        efr32mg12)
+            for p in "$ROOT"/dev/serial/by-id/usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_*-if00-port0; do
+                [ -e "$p" ] && { echo "$p"; return; }
+            done ;;
+    esac
+}
+
+# Who has PORT open, by container name where there is one. This has to run on
+# the host: cube_radio.py can't see processes in other containers.
+port_holders() {
+    local pid id name
+    for pid in $(fuser "$(readlink -f "$1")" 2>/dev/null); do
+        id=$(grep -oE '[0-9a-f]{64}' "$ROOT/proc/$pid/cgroup" 2>/dev/null | head -n 1)
+        name=""
+        [ -n "$id" ] && name=$(docker inspect --format '{{.Name}}' "$id" 2>/dev/null | tr -d /)
+        echo "${name:-$(cat "$ROOT/proc/$pid/comm" 2>/dev/null)}"
+    done | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+
+check_port_free() {
+    local port holders hint
+    port=$(radio_port "$CHIP")
+    [ -n "$port" ] && [ -e "$port" ] || fail "The radio's serial port is missing."
+    holders=$(port_holders "$port")
+    [ -n "$holders" ] || return 0
+    hint="Stop it first."
+    case " $holders " in
+        *" homeassistant "*) hint="Disable the integration that uses this radio (ZHA, for example) first." ;;
+        *" app_"*|*" addon_"*) hint="Stop that app first." ;;
+    esac
+    fail "The radio is in use by $holders. $hint"
+}
+
+# The host has no Python, so borrow the Supervisor image's.
+cube_radio() {
+    docker rm -f "$CONTAINER" > /dev/null 2>&1
+    docker run --rm --name "$CONTAINER" --pull never --network none \
+        --privileged -v /dev:/dev -v "$RADIO_DIR:/w:ro" -v "$BACKUP:/backup" \
+        --entrypoint python3 "$IMAGE" -u /w/cube_radio.py "$@"
+}
+
+# cube_radio, with its output in the log and the app's status.
+cube_radio_logged() {
+    local line
+    rm -f "$STATE_DIR/switch.rc"
+    { cube_radio "$@" 2>&1; echo $? > "$STATE_DIR/switch.rc"; } | while IFS= read -r line; do
+        say "$line"
+        case "$line" in
+            *%*block*) job running "Writing firmware: $(echo "$line" | awk '{print $1}')" ;;
+        esac
+    done
+    return "$(cat "$STATE_DIR/switch.rc" 2>/dev/null || echo 1)"
+}
+
+# The names cube2v0-eu-radios uses, for cube_radio.py's protocol names.
+state_name() {
+    case "$1" in
+        hci) echo hci-rcp ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# The stock Zigbee firmware's network, as on the first boot after a full
+# flash. The NVM reader on the chip means an earlier backup was interrupted.
+backup_stock_zigbee() {
+    case "$CHIP:$1" in
+        efr32mg12:futurehome|efr32mg12:cube-nvm-reader) ;;
+        *) return 0 ;;
+    esac
+    [ ! -e "$BACKUP/efr32mg12-nvm3.bin" ] || return 0
+    step "Backing up the factory Zigbee network"
+    cube_radio_logged nvm-backup efr32mg12 /backup/efr32mg12-nvm3.bin \
+        --reader /w/nvm-reader/efr32mg12.gbl --yes \
+        || fail "The factory Zigbee network could not be backed up. Try again, or skip the backup with: cube-radio set $FW --no-backup"
+}
+
+# Runs however the job ends, so Bluetooth comes back after a failure too.
+finish() {
+    trap - EXIT INT TERM
+    if [ "$JOB_OPEN" -eq 1 ]; then
+        docker rm -f "$CONTAINER" > /dev/null 2>&1
+        say "error: interrupted"
+        job failed "Interrupted. Try again."
+        JOB_OPEN=0
+    fi
+    systemctl restart cube2v0-eu-radios.service
+    publish
+}
+
+# run_job ACTION BACKUP: ACTION is set or update, for the loaded firmware.
+run_job() {
+    local image now proto result
+    ACTION=$1
+    exec 9>"$LOCK"
+    flock -n 9 || fail "Another radio is being switched. Wait for it to finish."
+    JOB_OPEN=1
+    trap finish EXIT
+    trap 'exit 1' INT TERM
+    : > "$LOG"
+    mkdir -p "$BACKUP"
+    chmod 700 "$BACKUP"
+
+    image=$SET_IMAGE
+    [ "$ACTION" = update ] && image=$UPDATE_IMAGE
+    [ -f "$RADIO_DIR/$image" ] || fail "This OS image doesn't include $image."
+
+    step "Checking the radio"
+    [ "$CHIP" = efr32bg22 ] && systemctl stop cube2v0-eu-hci-uart@ttyS0.service
+    check_port_free
+    now=$(cube_radio detect --radio "$CHIP" --json 2>>"$LOG")
+    proto=$(echo "$now" | jq -r '.[0].detected.protocol // "unknown"' 2>/dev/null)
+    say "The $CHIP runs: ${proto:-unknown}"
+    if [ "$ACTION" = update ]; then
+        [ "$(state_name "$proto")" = "$DETECTED" ] \
+            || fail "The radio doesn't run the $FW firmware (found: ${proto:-unknown}). Nothing was written."
+    else
+        [ "$(state_name "$proto")" != "$DETECTED" ] \
+            || fail "The radio already runs the $FW firmware. Nothing was written. Use update to write it again."
+        [ "$2" = no ] || backup_stock_zigbee "$proto"
+    fi
+
+    step "Writing firmware"
+    cube_radio_logged flash "$CHIP" "/w/$image" --yes \
+        || fail "Writing the firmware failed. Try again: the radio can still be written to."
+    # cube_radio.py succeeds if anything answers afterwards.
+    result=$(awk '$1 == "protocol:" {p = $2} END {print p}' "$LOG")
+    [ "$(state_name "$result")" = "$DETECTED" ] \
+        || fail "The radio answers as ${result:-unknown} after writing the $FW firmware."
+
+    say "Done. $TITLE: $SETTINGS"
+    job "done" "Done. $SETTINGS"
+    JOB_OPEN=0
+}
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+usage() {
+    echo "usage: cube-radio [status]" >&2
+    echo "       cube-radio set FIRMWARE [--yes] [--no-backup]" >&2
+    echo "       cube-radio update FIRMWARE [--yes]" >&2
+    echo "FIRMWARE: $(catalog | cut -d'|' -f1 | tr '\n' ' ')" >&2
+    exit 2
+}
+
+cmd_status() {
+    status_json | jq -r '.radios[] | "\(.chip): \(.firmware), port \(.port // "unknown")",
+        (.options[] | "  \(if .current then "*" else " " end) \(.name)\t\(.title)")'
+}
+
+cmd_job() {
+    local action=$1 yes=0 backup=yes answer
+    shift
+    if [ $# -eq 0 ] || ! load_firmware "$1"; then usage; fi
+    shift
+    while [ $# -gt 0 ]; do
+        case "$action:$1" in
+            *:--yes) yes=1 ;;
+            set:--no-backup) backup=no ;;
+            *) usage ;;
+        esac
+        shift
+    done
+    if [ "$yes" -eq 0 ]; then
+        echo "This writes the $FW firmware to the $CHIP. Don't unplug the hub meanwhile."
+        [ "$action" = set ] && echo "It ERASES any network stored on that radio."
+        printf "Type 'yes' to go on: "
+        read -r answer
+        [ "$answer" = yes ] || { echo "Nothing done."; exit 1; }
+    fi
+    run_job "$action" "$backup"
+}
+
+# Any app with D-Bus access can send a request, so accept only known ones.
+cmd_service() {
+    case "$1" in
+        status) publish ;;
+        set:*|update:*)
+            load_firmware "${1#*:}" || fail "unknown firmware in request: $1"
+            run_job "${1%%:*}" yes ;;
+        *) fail "unknown request: $1" ;;
+    esac
+}
+
+mkdir -p "$STATE_DIR"
+case "${1:-status}" in
+    status) cmd_status ;;
+    set|update) cmd_job "$@" ;;
+    service) [ $# -eq 2 ] || usage; cmd_service "$2" ;;
+    *) usage ;;
+esac
