@@ -131,6 +131,7 @@ and open its page. First disable ZHA, or stop any app that uses the radio.
 > [!IMPORTANT]
 > Switching erases the Zigbee network stored on the radio, so back it up in ZHA
 > or Zigbee2MQTT if you want to keep your network details.
+
 If the firmware is upgraded through an OS update, the same Cube Radios page can
 write that newer release's firmware while keeping the network details.
 
@@ -178,11 +179,13 @@ power does fail, the next boot tries again.
 - It only replaces the factory firmware. A chip that already runs something else
   keeps it, along with its network.
 - OS updates never do this. On a hub that got this feature through an OS update,
-  use the [Cube Radios app](#switching-between-zigbee-and-thread).
+  use the [Cube Radios app](#reflashing-the-radio-firmwares).
 - The Zigbee network that the Futurehome software stored on the chip is erased,
   after it has been backed up. If the backup fails on five boots in a row, the
   Zigbee radio is flashed without one.
-- The Z-Wave radio keeps its firmware and its network.
+- The Z-Wave radio keeps its existing firmware and any network details stored
+  inside it. It is unclear whether an existing network can be picked up by
+  zwave2js, so users should plan on starting from scratch for Z-Wave as well.
 - The backups are in `/mnt/overlay/cube2v0-eu/radio-backup/` on the hub. OS
   updates leave them alone, but a device wipe or another `flash.sh flash` deletes
   them, and Home Assistant's own backups don't include them. Copy them off the
