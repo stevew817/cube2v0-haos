@@ -5,7 +5,7 @@ CP2102N USB-to-UART bridge.
 
 The board facts below come from measurements on the hub. Details and method
 are in [`docs/ai/original-radio-fw.md`](../../../../docs/ai/original-radio-fw.md).
-Switching between stock and the NCP, and what any other firmware for this chip
+Switching between stock and our firmware, and what any firmware for this chip
 must provide, is in
 [`docs/ai/updating-to-zigbee-EZSP-NCP.md`](../../../../docs/ai/updating-to-zigbee-EZSP-NCP.md).
 
@@ -13,7 +13,8 @@ must provide, is in
 |---|---|
 | UART | USART0: TX PA0 and RX PA1 (loc 0), CTS PA2 (loc 30, driven by the CP2102N's RTS), RTS PD15 (loc 18, drives the CP2102N's CTS) |
 | Clocks | HFXO 38.4 MHz. CTUNE is in the `MFG_CTUNE` token at `0x0FE00100` (`0x014C`). LF clocks come from LFRCO. |
-| Power | DC-DC on (DCDCTODVDD, low-noise mode), as the stock firmware runs it |
+| Power | DC-DC on (DCDCTODVDD, low-noise mode), as the stock firmware runs it. Even so, the chip's ADC reads AVDD, DVDD, IOVDD and PAVDD all at 3.34 V, with DECOUPLE at 1.22 V and VSS at 0 as checks. So the board feeds DVDD from 3.3 V, not from the DC-DC. |
+| PA supply | PAVDD is 3.3 V, so the 2.4 GHz high-power PA can reach about +19 dBm, and `SL_RAIL_UTIL_PA_VOLTAGE_MV` is 3300. The stock firmware picks its PA curve for 1.8 V whenever the DC-DC is on, so its dBm values don't match this board. |
 | Bootloader | Gecko bootloader 1.7.0 with Futurehome's AA-framed front end. The application is linked at `0x0`. |
 | Other pins | PA4 goes to the SoC's GPIO1_A3 through R154; the escape hatch uses it. Every other pin is unconnected. |
 
@@ -73,7 +74,9 @@ It does not implement:
 - LED control;
 - the "member of all groups" mode, which Nabu Casa withdrew.
 
-There are two ways back into the bootloader:
+Its way back into the bootloader is EZSP `launchStandaloneBootloader`
+(`0x008F`) with mode 1; Gecko SDK 4.4 ignores mode 0. The escape hatch below
+works as well.
 
 - **EZSP `launchStandaloneBootloader`** (`0x008F`) with mode 1. Gecko SDK 4.4
   ignores mode 0.
@@ -98,3 +101,55 @@ It speaks the Futurehome AA framing at 115200 baud without flow control. It
 reads only `0xF7000`–`0x100000`. Both ways back into the bootloader work:
 Futurehome command `0x0006`, and the escape hatch, which is checked before the
 UART is set up.
+
+### `ot-rcp`
+
+This is an OpenThread RCP: an 802.15.4 radio that the host drives over Spinel,
+on the same UART with hardware flow control. With the OpenThread Border Router
+add-on it makes Home Assistant a Thread border router, which Matter-over-Thread
+devices need. It is based on Gecko SDK 4.4's `ot-rcp` sample (OpenThread
+`2.4.6.0_GitHub-bdb394eb3`, RCP API version 11). Build it with:
+
+```bash
+tools/radio/firmware/build.sh efr32mg12/ot-rcp
+```
+
+The chip runs either the RCP or the EZSP NCP, not both. Flash
+`cube-ot-rcp.gbl`. Its NVM3 area is the same as the NCP's and it erases it as
+well, so another firmware's leftovers can't stop it at boot.
+
+**Settings beyond the sample.** Most follow Nabu Casa's Gecko SDK 4.4 RCP
+builds:
+
+| Setting | Sample default | Here |
+|---|---|---|
+| UART | 115200 baud | 460800 baud, the add-on's default. RTS/CTS as in the sample. |
+| Default TX power | 0 dBm | 10 dBm. The host can change it over Spinel until the next reset. |
+| `OPENTHREAD_CONFIG_PLATFORM_BOOTLOADER_MODE_ENABLE` | Meant to be on with `bootloader_interface`, but off: Gecko SDK 4.4.6's `openthread-core-efr32-config.h` tests the component catalog macro without including the catalog | 1, set as `-D`, so Spinel `RESET` with type `BOOTLOADER` calls `bootloader_rebootAndInstall()` |
+
+`main.c` and `app.c` are our own. `app.c` creates the single OpenThread
+instance, starts the Spinel side, and runs OpenThread's tasklets and drivers
+in the main loop, as the sample does.
+
+Its way back into the bootloader is Spinel `RESET` with type `BOOTLOADER` (3).
+The escape hatch below works as well.
+
+Tested on the hub: NCP to RCP, then into the bootloader through Spinel and
+through the escape hatch. Over Spinel, the RCP accepts 10, 13 and 20 dBm, and
+reads back 15 for 16. The OpenThread Border Router add-on's `otbr-agent`
+(stable and beta) accepts it: its OpenThread is at RCP API 12 and takes RCPs
+from 4 up. Not tested yet: a Thread network with real devices, and real RF
+range at any power.
+
+## Escape hatch
+
+Every firmware here checks it. If the host holds PA4 low (GPIO1_A3 on the SoC
+side) across a reset, the firmware reboots into the bootloader. The check is
+the first thing in `main()`, before any initialisation, so it works even if
+the SDK's init or the firmware's protocol would hang. PA4 is pulled up only
+during the check, so it reads high unless the host drives it. The code is in
+[`common/cube_escape_hatch.c`](common/cube_escape_hatch.c), shared by all
+projects (see [How a build works](../README.md#how-a-build-works)).
+
+Either way into the bootloader, the chip ends up in the Futurehome bootloader
+(ping answers `0x98`), and `cube_radio.py flash` can flash it from there.

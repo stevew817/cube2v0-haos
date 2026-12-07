@@ -97,7 +97,11 @@ The command gets into the bootloader the first way that works:
 2. **EZSP NCP.** It answers an ASH reset. The command does the version
    handshake, then sends `launchStandaloneBootloader` (`0x008F`) with mode 1.
    Gecko SDK 4.4 ignores mode 0.
-3. **PA4 escape hatch.** Used when nothing answers. The command drives
+3. **OpenThread RCP.** It answers a Spinel property read at 460800 or 115200
+   baud. The command sends Spinel `RESET` with type `BOOTLOADER` (3) at that
+   speed, then goes back to 115200 for the bootloader. An RCP built without
+   bootloader support just restarts, and the escape hatch takes over.
+4. **PA4 escape hatch.** Used when nothing else gets the chip there. The command drives
    GPIO1_A3 low, which is wired to the module's PA4, pulses nRESET, and keeps
    GPIO1_A3 low for 2 s. Firmware built in
    [`firmware/efr32mg12`](firmware/efr32mg12/README.md) reboots into the
@@ -105,8 +109,7 @@ The command gets into the bootloader the first way that works:
    restarts, and the stock application is then sent in with 0x0006. This
    drives host GPIOs, so it only works in a privileged container.
 
-Firmware outside these three may leave the chip reachable only over SWD.
-OpenThread RCP firmware is not handled yet.
+Firmware outside these four may leave the chip reachable only over SWD.
 
 | Option | Effect |
 |--------|--------|
@@ -257,6 +260,7 @@ stock firmware and against the ASH examples in Silicon Labs UG101. Then they run
 the whole detect path against simulated radios on a pty. The flash tests run
 against a simulated Futurehome bootloader, which checks every XMODEM block and
 reassembles the image. In front of that bootloader they put either the stock
-application or an EZSP NCP. The simulated NCP launches the bootloader only for
-a nonzero mode, and reads the simulated PA4 shortly after a simulated nRESET
-for the escape hatch.
+application, an EZSP NCP or an OpenThread RCP. The simulated NCP launches the
+bootloader only for a nonzero mode. The simulated RCP only hears frames sent at
+460800 baud, read from the pty's settings. Both read the simulated PA4 shortly
+after a simulated nRESET for the escape hatch.

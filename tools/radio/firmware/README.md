@@ -8,6 +8,8 @@ its own subfolder, and each firmware project lives one level below that:
 
 | Chip | Project | Firmware |
 |---|---|---|
+| EFR32MG12 | [`efr32mg12/ezsp-ncp`](efr32mg12/README.md#ezsp-ncp) | EZSP NCP (UART, RTS/CTS) for ZHA / Zigbee2MQTT |
+| EFR32MG12 | [`efr32mg12/ot-rcp`](efr32mg12/README.md#ot-rcp) | OpenThread RCP (Spinel, UART, RTS/CTS) for the OpenThread Border Router add-on |
 | EFR32MG12 | [`efr32mg12/ezsp-ncp`](efr32mg12/README.md) | EZSP NCP (UART, RTS/CTS) for ZHA / Zigbee2MQTT |
 | EFR32MG12 | [`efr32mg12/nvm-reader`](efr32mg12/README.md#nvm-reader) | Temporary image that reads out the NVM3 area, for `cube_radio.py nvm-backup` |
 | EFR32BG22 | [`efr32bg22/hci-rcp`](efr32bg22/hci-rcp) | Bluetooth HCI RCP (H4, 115200, no flow control) for BlueZ: `btattach -B /dev/ttyS0 -P h4 -S 115200 -N`. Has the UART-break escape hatch; the controller also enters the bootloader on vendor command `0xFC18`. |
@@ -49,10 +51,14 @@ Output goes to `tools/radio/firmware/out/CHIP/PROJECT/`, which is gitignored:
    - `GBL_ARGS`: link address, end of flash and RAM range, for `gbl.py create`.
 
    It also defines `configure()`.
-2. `slc generate` creates a makefile project for `PART` from `NAME.slcp`.
+2. The project folder is copied to a work folder, together with the files in
+   the chip's `common/` folder, if there is one. Code every firmware for a
+   chip needs, such as the EFR32MG12's escape hatch, lives there; a project
+   lists it in its `.slcp` as if it were its own.
+3. `slc generate` creates a makefile project for `PART` from `NAME.slcp`.
    slc 6 needs the Python adapter pack passed with `--tool-path`, or every
    template generator fails.
-3. `build_id.h` is written into the generated project. It defines
+4. `build_id.h` is written into the generated project. It defines
    `BUILD_ID`, the repo's `git describe --always --dirty` passed in from
    `build.sh`, and `BUILD_PART`. Sources can include it.
 
@@ -61,15 +67,15 @@ Output goes to `tools/radio/firmware/out/CHIP/PROJECT/`, which is gitignored:
    `configure()` fills them in with `set_pins FILE TAG NAME=VALUE...`
    ([`set_pins.py`](set_pins.py)). The build stops if any
    `#warning ... not configured` remains.
-4. `make` builds the release configuration.
-5. [`gbl.py create`](gbl.py) writes the GBL. We use our own writer because
+5. `make` builds the release configuration.
+6. [`gbl.py create`](gbl.py) writes the GBL. We use our own writer because
    `silabs.com` refuses scripted downloads, so Simplicity Commander can't be
    pinned in the Dockerfile. It uses only the four original
    tags: `HEADER_V3`, `APPLICATION`, `PROG` and `END`. Every Gecko
    bootloader understands those. Before writing, it checks the image the way
    a bootloader's `verifyApplication` will: SP in RAM, reset vector inside
    the image, and application properties present and unsigned.
-6. If the ELF defines `linker_nvm_begin` and `linker_nvm_end`, `NAME.gbl` gets
+7. If the ELF defines `linker_nvm_begin` and `linker_nvm_end`, `NAME.gbl` gets
    `--erase` over that range. The image is preceded by a `PROG` tag of `0xFF`
    bytes, which the bootloader writes by erasing each page first.
 

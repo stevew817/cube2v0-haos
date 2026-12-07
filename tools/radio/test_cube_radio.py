@@ -522,13 +522,20 @@ class EzspDfu(AshServer, FuturehomeDfu):
         if self.hung:  # firmware that answers nothing, even after a reset
             self.rx.clear()
             return b""
-        out = self.ash_serve()
-        if self.bootloader_requests and self.bootloader_requests[-1]:
-            self.bootloader_requests = ()
+        out = self.app_serve()
+        if self.wants_bootloader():
             self.mode = "boot"
             self.events.append("bootloader")
             out += _fh(0x80, 0x000A, b"\x00") * 3
         return out
+
+    def app_serve(self):
+        return self.ash_serve()
+
+    def wants_bootloader(self):
+        wants = bool(self.bootloader_requests and self.bootloader_requests[-1])
+        self.bootloader_requests = ()
+        return wants
 
     def reset(self):
         self.mode = "app"
@@ -543,12 +550,25 @@ class EzspDfu(AshServer, FuturehomeDfu):
             os.write(self.master, _fh(0x80, 0x000A, b"\x00") * 3)
 
 
-class SpinelRcp(FakeRadio):
-    """Answers only at the baud the test opened it at; pty ignores baud, so
-    this just checks the framing."""
+class SpinelServer:
+    """Minimal OpenThread RCP: version properties and RESET. A pty carries
+    bytes at any speed, so with `baud` set it reads the speed the host set on
+    the tty and ignores everything sent at another one, as the UART would."""
 
-    def handle(self):
+    baud = None
+    resets = ()
+
+    def baud_ok(self) -> bool:
+        if self.baud is None:
+            return True
+        import termios
+        return termios.tcgetattr(self._slave)[4] == cr._BAUD[self.baud]
+
+    def spinel_serve(self):
         out = b""
+        if not self.baud_ok():
+            self.rx.clear()
+            return out
         while self.rx.count(0x7E) >= 2:
             start = self.rx.index(0x7E)
             end = self.rx.index(0x7E, start + 1)
@@ -557,6 +577,9 @@ class SpinelRcp(FakeRadio):
             if len(f) < 3 or cr.crc16_x25(f[:-2]) != struct.unpack("<H", f[-2:])[0]:
                 continue
             hdr, cmd, prop = f[0], f[1], f[2]
+            if cmd == cr.SPINEL_CMD_RESET:
+                self.resets = (*self.resets, prop)
+                continue
             if cmd != cr.SPINEL_CMD_PROP_VALUE_GET:
                 continue
             if prop == cr.SPINEL_PROP_NCP_VERSION:
@@ -567,6 +590,31 @@ class SpinelRcp(FakeRadio):
                 continue
             out += cr.hdlc_frame(bytes([hdr, cr.SPINEL_CMD_PROP_VALUE_IS, prop]) + val)
         return out
+
+
+class SpinelRcp(SpinelServer, FakeRadio):
+    def handle(self):
+        return self.spinel_serve()
+
+
+class SpinelDfu(SpinelServer, EzspDfu):
+    """Our OpenThread RCP at 460800 baud on top of the Futurehome bootloader.
+    RESET with type BOOTLOADER reboots into it, unless built without
+    `bootloader` support, when the RCP just restarts."""
+
+    baud = 460800
+
+    def __init__(self, bootloader=True, **kw):
+        self.bootloader = bootloader
+        super().__init__(**kw)
+
+    def app_serve(self):
+        return self.spinel_serve()
+
+    def wants_bootloader(self):
+        wants = self.bootloader and cr.SPINEL_RESET_BOOTLOADER in self.resets
+        self.resets = ()
+        return wants
 
 
 class StockZwave(FakeRadio):
@@ -1184,7 +1232,7 @@ class Flash(unittest.TestCase):
             yield False
         real, cr.gpio_held_low = cr.gpio_held_low, no_gpio
         try:
-            with self.assertRaisesRegex(cr.FlashError, "neither"):
+            with self.assertRaisesRegex(cr.FlashError, "answered"):
                 self.flash(fake)
         finally:
             cr.gpio_held_low = real
@@ -1195,6 +1243,32 @@ class Flash(unittest.TestCase):
         self.assert_received(fake)
         self.assertEqual(fake.events, ["bootloader", "eot", "main start"])
         self.assertTrue(any("launchStandaloneBootloader" in m for m in msgs), msgs)
+
+    def test_from_ot_rcp(self):
+        fake = SpinelDfu()
+        msgs = self.flash(fake)
+        self.assert_received(fake)
+        self.assertEqual(fake.events, ["bootloader", "eot", "main start"])
+        self.assertTrue(any("Spinel RESET" in m for m in msgs), msgs)
+
+    def test_ot_rcp_without_bootloader_reset_falls_back_to_hatch(self):
+        fake = SpinelDfu(bootloader=False)
+        with self.with_hatch(fake):
+            msgs = self.flash(fake)
+        self.assert_received(fake)
+        self.assertEqual(fake.events, ["reset", "hatch", "eot", "main start"])
+        self.assertTrue(any("escape hatch" in m for m in msgs), msgs)
+
+    def test_spinel_reset_restores_baud(self):
+        fake = SpinelRcp()
+        fake.baud = 115200
+        try:
+            with cr.SerialPort(fake.path, 115200) as port:
+                self.assertTrue(cr.spinel_reset_to_bootloader(port))
+                self.assertEqual(port.baud, 115200)
+        finally:
+            fake.close()
+        self.assertEqual(fake.resets, (cr.SPINEL_RESET_BOOTLOADER,))
 
     @contextlib.contextmanager
     def with_hatch(self, fake):

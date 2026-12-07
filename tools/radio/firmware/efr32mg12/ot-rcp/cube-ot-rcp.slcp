@@ -1,0 +1,75 @@
+# OpenThread RCP (Spinel over UART, hardware flow control) for the Futurehome
+# Cube-2v0-EU's EFR32MG12P432F1024IM48. Based on the Gecko SDK 4.4 ot-rcp
+# sample, with Nabu Casa's settings for it. For the OpenThread Border Router
+# add-on. See tools/radio/firmware/efr32mg12/README.md.
+project_name: cube-ot-rcp
+label: Cube-2v0-EU OpenThread RCP
+package: OpenThread
+category: OpenThread Examples
+quality: experimental
+description: >
+  OpenThread RCP over USART0 with RTS/CTS for the Cube-2v0-EU's EFR32MG12,
+  with a boot-time escape hatch into the Futurehome (Gecko 1.7.0) bootloader.
+
+component:
+  - id: ot_stack_rcp
+  - id: ot_crash_handler
+  - id: uartdrv_usart
+    instance:
+      - vcom
+  - id: rail_util_pti
+  # bootloader_rebootAndInstall(), for the escape hatch and for Spinel's
+  # RESET to the bootloader (see the define below).
+  - id: bootloader_interface
+  - id: emlib_gpio
+
+configuration:
+  - name: SL_BOARD_ENABLE_VCOM
+    value: 1
+  - name: OPENTHREAD_CONFIG_HEAP_EXTERNAL_ENABLE
+    value: 0
+  # 460800 baud is the OpenThread Border Router add-on's default, and what
+  # Nabu Casa's RCP builds use.
+  - name: SL_UARTDRV_USART_VCOM_BAUDRATE
+    value: 460800
+  - name: SL_UARTDRV_USART_VCOM_FLOW_CONTROL_TYPE
+    value: uartdrvFlowControlHwUart
+  # The board's 38.4 MHz crystal. CTUNE comes from the MFG_CTUNE token at
+  # 0x0FE00100; this is only the fallback.
+  - name: SL_DEVICE_INIT_HFXO_FREQ
+    value: 38400000
+  - name: SL_DEVICE_INIT_HFXO_CTUNE
+    value: 332
+  # The stock firmware runs the DC-DC in low-noise mode (EMU_PWRCFG = DCDCTODVDD).
+  - name: SL_DEVICE_INIT_DCDC_ENABLE
+    value: 1
+  # The PA runs from the 3.3 V rail: PAVDD measured 3.34 V with the chip's ADC
+  # (tools/radio/firmware/efr32mg12/README.md). Same as the SDK default; set
+  # here because the stock firmware assumed 1.8 V.
+  - name: SL_RAIL_UTIL_PA_VOLTAGE_MV
+    value: 3300
+  - name: SL_RAIL_UTIL_PTI_MODE
+    value: RAIL_PTI_MODE_DISABLED
+
+source:
+  - path: main.c
+  - path: app.c
+  - path: cube_escape_hatch.c   # from ../common, copied in by the build
+include:
+  - path: .
+    file_list:
+      - path: cube_escape_hatch.h
+
+define:
+  # Answer Spinel RESET with type BOOTLOADER (3) with
+  # bootloader_rebootAndInstall(), and report SPINEL_CAP_RCP_RESET_TO_BOOTLOADER.
+  # The SDK means to turn this on whenever bootloader_interface is present, but
+  # openthread-core-efr32-config.h tests SL_CATALOG_GECKO_BOOTLOADER_INTERFACE_PRESENT
+  # without including sl_component_catalog.h, so in Gecko SDK 4.4.6 it stays off.
+  - name: OPENTHREAD_CONFIG_PLATFORM_BOOTLOADER_MODE_ENABLE
+    value: 1
+  # The SDK default is 0 dBm. The PA runs on 3.3 V (up to about +19 dBm), and
+  # 10 dBm stays well under the EU limit of 20 dBm EIRP. The host can still
+  # change it over Spinel, until the next reset.
+  - name: OPENTHREAD_CONFIG_DEFAULT_TRANSMIT_POWER
+    value: 10
