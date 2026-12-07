@@ -377,10 +377,6 @@ apply_version_suffix() {
   [[ "${VERSION_SUFFIX_SET}" -eq 1 ]] || return 0
   local meta="${OS_DIR}/buildroot-external/meta"
   [[ -f "${meta}" ]] || die "Missing ${meta}"
-  if [[ -n "${VERSION_SUFFIX_OVERRIDE}" \
-      && ! "${VERSION_SUFFIX_OVERRIDE}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
-    die "VERSION_SUFFIX must be empty or made of letters, numbers, '.', '_', '+', '-' (got ${VERSION_SUFFIX_OVERRIDE})"
-  fi
   local shown="${VERSION_SUFFIX_OVERRIDE}"
   [[ -n "${shown}" ]] || shown="<empty>"
   log "Setting VERSION_SUFFIX=${shown} in operating-system meta for this build"
@@ -402,12 +398,14 @@ apply_version_suffix() {
   mv "${tmp}" "${meta}"
 }
 
+# Supervisor must be able to order the resulting version, or the OTA crashes.
+# Keep in step with scripts/merge-update-channel.sh.
 validate_version_suffix() {
   [[ "${VERSION_SUFFIX_SET}" -eq 1 ]] || return 0
-  if [[ -n "${VERSION_SUFFIX_OVERRIDE}" \
-      && ! "${VERSION_SUFFIX_OVERRIDE}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
-    die "VERSION_SUFFIX must be empty or made of letters, numbers, '.', '_', '+', '-' (got ${VERSION_SUFFIX_OVERRIDE})"
-  fi
+  [[ -n "${VERSION_SUFFIX_OVERRIDE}" ]] || return 0
+  local num='(0|[1-9][0-9]*)'
+  [[ "${VERSION_SUFFIX_OVERRIDE}" =~ ^${num}(-(alpha|beta|rc)\.${num})?$ ]] \
+    || die "VERSION_SUFFIX must be empty, N, or N-alpha.N / N-beta.N / N-rc.N, for example 1 or 0-alpha.4 (got ${VERSION_SUFFIX_OVERRIDE})"
 }
 
 require_os_submodule() {
