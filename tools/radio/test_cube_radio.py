@@ -19,7 +19,9 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "firmware"))
 import cube_radio as cr  # noqa: E402
+import gbl  # noqa: E402
 
 
 # --------------------------------------------------------------------------
@@ -88,6 +90,167 @@ class StockBgapi(FakeRadio):
                 out += bytes.fromhex("20 06 01 03 eb 12 08 b3 5b 4c")
             elif cmd == bytes.fromhex("20 01 01 01 00"):
                 out += self.BOOT
+        return out
+
+
+def bg22_app_image(size=1000) -> bytes:
+    """A Cortex-M image gbl.py accepts: SP, reset vector, word 13 pointing to
+    ApplicationProperties_t (version 1, unsigned)."""
+    img = bytearray(size)
+    struct.pack_into("<II", img, 0, 0x20008000, 0x6101)
+    struct.pack_into("<I", img, 13 * 4, 0x6000 + 0x80)
+    img[0x80:0x90] = gbl.APP_PROPERTIES_MAGIC
+    struct.pack_into("<II", img, 0x90, 0x0101, 0)
+    for i in range(0x100, size):
+        img[i] = i & 0xFF
+    return bytes(img)
+
+
+class Bg22Dfu(FakeRadio):
+    """EFR32BG22 with the stock 1.10.3 BGAPI UART DFU bootloader in front of
+    either the stock BGAPI NCP ("bgapi"), our HCI RCP ("hci") or no valid
+    application ("none"). Starts in `mode` ("app" or "dfu").
+
+    The bootloader accepts dfu_flash_upload and writes PROG tags into a model
+    of the application flash as they complete (a write starting on an 8 kB
+    page erases it first), like the real BGAPI UART DFU parser. `vectors`
+    records the reset vector after each tag, `cut_after` stops answering
+    after that many upload packets (power cut), and a finished upload makes
+    the HCI RCP the application."""
+
+    BOOT = StockBgapi.BOOT
+    DFU_BOOT = bytes.fromhex("a0 04 00 00 03 00 0a 01")  # captured on the hub
+    PAGE = 0x2000
+
+    def __init__(self, app="bgapi", mode="app", cut_after=None):
+        self.app, self.mode, self.events = app, mode, []
+        self.flash = bytearray(b"\xff" * 0x52000)
+        if app != "none":
+            self.flash[0:8] = struct.pack("<II", 0x20008000, 0x6101)
+        self.upload, self.parsed, self.vectors, self.packets = bytearray(), 0, [], 0
+        self.tag = None
+        self.cut_after = cut_after
+        super().__init__()
+
+    def vector_erased(self):
+        return self.flash[4:8] == b"\xff" * 4
+
+    def _boot_app(self):
+        if self.app == "none" or self.vector_erased():
+            self.events.append("bootloader (no app)")
+            self.mode = "dfu"
+            return self.DFU_BOOT
+        self.events.append("app")
+        self.mode = "app"
+        if self.app == "bgapi":
+            return StockBgapi.BOOT
+        return b""
+
+    def hatch(self):
+        """nRESET with PA06 held low: only our HCI RCP reboots into DFU."""
+        self.events.append("hatch")
+        if self.app == "hci":
+            self.mode = "dfu"
+            return self.DFU_BOOT
+        return self._boot_app()
+
+    def _parse_upload(self):
+        """Stream like the bootloader's GBL parser: program data is written
+        as it arrives, and a write that starts on a page boundary erases the
+        page first."""
+        while True:
+            if self.tag is None:
+                if len(self.upload) < self.parsed + 8:
+                    return
+                tag, n = struct.unpack_from("<II", self.upload, self.parsed)
+                prog = tag in (gbl.TAG_PROG, gbl.TAG_ERASEPROG)
+                if prog and len(self.upload) < self.parsed + 12:
+                    return
+                self.tag = [tag, n, self.parsed + (12 if prog else 8), self.parsed + 8 + n,
+                            struct.unpack_from("<I", self.upload, self.parsed + 8)[0] - 0x6000
+                            if prog else None]
+            tag, n, pos, tag_end, addr = self.tag
+            if addr is None:
+                if len(self.upload) < tag_end:
+                    return
+            else:
+                avail = min(len(self.upload), tag_end)
+                for i in range(pos, avail):
+                    a = addr + i - (tag_end - n + 4)
+                    if a % self.PAGE == 0:
+                        self.flash[a:a + self.PAGE] = b"\xff" * self.PAGE
+                    self.flash[a] &= self.upload[i]
+                self.tag[2] = avail
+                if avail < tag_end:
+                    return
+                self.vectors.append(bytes(self.flash[4:8]))
+            self.parsed, self.tag = tag_end, None
+
+    def handle(self):
+        out = b""
+        while self.rx:
+            if self.mode == "app" and self.app == "hci":
+                if self.rx[0] != 0x01:
+                    del self.rx[0]
+                    continue
+                if len(self.rx) < 4 or len(self.rx) < 4 + self.rx[3]:
+                    break
+                opcode = struct.unpack_from("<H", self.rx, 1)[0]
+                del self.rx[:4 + self.rx[3]]
+                if opcode == 0x1001:
+                    out += bytes([0x04, 0x0E, 12, 1, 0x01, 0x10, 0x00, 13, 0x34, 0x12,
+                                  13, 0xFF, 0x02, 0x78, 0x56])
+                elif opcode == 0xFC18:  # no answer, straight into the bootloader
+                    self.events.append("bootloader")
+                    self.mode = "dfu"
+                    out += self.DFU_BOOT
+                continue
+            # BGAPI framing, in the app or in the bootloader. The bootloader
+            # drops bytes until a command header (0x20).
+            if self.mode == "dfu" and self.rx[0] != 0x20:
+                del self.rx[0]
+                continue
+            if len(self.rx) < 4:
+                break
+            n = ((self.rx[0] & 7) << 8) | self.rx[1]
+            if len(self.rx) < 4 + n:
+                break
+            cmd = bytes(self.rx[:4 + n])
+            del self.rx[:4 + n]
+            if self.mode == "app":
+                if cmd == bytes.fromhex("20 01 01 01 01"):
+                    self.events.append("bootloader")
+                    self.mode = "dfu"
+                    out += self.DFU_BOOT
+                elif cmd[:4] == bytes.fromhex("20 04 00 01"):
+                    raise AssertionError("DFU command sent to the application")
+                else:
+                    self.rx[:0] = cmd
+                    out += StockBgapi.handle(self)
+            else:
+                if cmd == bytes.fromhex("20 04 00 01 00 00 00 00"):
+                    out += bytes.fromhex("20 02 00 01 00 00")
+                elif cmd == bytes.fromhex("20 01 00 00 00"):
+                    out += self._boot_app()
+                elif cmd[2:4] == b"\x00\x02":  # dfu_flash_upload
+                    self.packets += 1
+                    if self.cut_after is not None and self.packets > self.cut_after:
+                        continue  # power cut: nothing more is written or answered
+                    self.upload += cmd[5:5 + cmd[4]]
+                    self._parse_upload()
+                    out += bytes.fromhex("20 02 00 02 00 00")
+                elif cmd == bytes.fromhex("20 00 00 03"):  # dfu_flash_upload_finish
+                    try:
+                        cr.parse_gbl(bytes(self.upload))
+                        ok = self.parsed == len(self.upload)
+                    except cr.FlashError:
+                        ok = False
+                    if ok:
+                        self.events.append("installed")
+                        self.app = "hci"
+                    out += bytes.fromhex("20 02 00 03") + (b"\x00\x00" if ok else b"\x03\x0b")
+                    self.upload, self.parsed, self.tag = bytearray(), 0, None
+                # anything else, system_hello included, gets no answer
         return out
 
 
@@ -250,6 +413,44 @@ def _pop_fh(buf):
     f = bytes(buf[:5 + buf[1]])
     del buf[:5 + buf[1]]
     return f[2] & 0xE0, ((f[2] & 0x1F) << 8) | f[3], f[4:-1]
+
+
+class Mg12WithReader(FuturehomeDfu):
+    """A stock MG12 whose bootloader starts what was uploaded: the NVM reader
+    if the image contains its product id. `flip` damages one byte of the
+    second pass over the NVM3 area."""
+
+    def __init__(self, reader=False, flip=False, **kw):
+        self.reader, self.flip, self.reads = reader, flip, 0
+        self.nvm = bytes((i * 7 + (i >> 8)) & 0xFF for i in range(cr.MG12_NVM3_SIZE))
+        super().__init__(**kw)
+
+    def handle(self):
+        if self.events[-1:] == ["main start"]:
+            self.events.append("started")
+            self.reader = b"cube-nvm-reader" in self.received
+        if self.mode != "app" or not self.reader:
+            return super().handle()
+        f = _pop_fh(self.rx)
+        if f is None:
+            return b""
+        _, sig, p = f
+        if sig == 0x0000:
+            return _fh(0x40, sig, b"\x04")
+        if sig == 0x0002:
+            return _fh(0x40, sig, b"cube\x01\x00")
+        if sig == 0x0006:
+            self.mode, self.reader = "boot", False
+            self.events.append("bootloader")
+            return _fh(0x40, sig, b"\x00") + _fh(0x80, 0x000A, b"\x00") * 3
+        if sig == 0x1F00:
+            addr, n = struct.unpack("<IB", p)
+            self.reads += 1
+            data = bytearray(self.nvm[addr - 0xF7000:addr - 0xF7000 + n])
+            if self.flip and self.reads == 400:
+                data[0] ^= 1
+            return _fh(0x40, sig, b"\x00" + p[:4] + bytes(data))
+        return b""
 
 
 class AshServer:
@@ -473,6 +674,34 @@ class RestartedZwave(StockZwave):
         return super().handle()
 
 
+class ZwaveNvm(StockZwave):
+    """Stock Z-Wave firmware with FUNC_ID_NVM_BACKUP_RESTORE (0x2E). `short`
+    reports the end of the NVM half-way."""
+
+    def __init__(self, short=False):
+        self.nvm, self.short, self.events = bytes(range(256)) * 3, short, []
+        super().__init__()
+
+    def handle(self):
+        while self.rx and self.rx[0] in (cr.ZW_ACK, cr.ZW_NAK):
+            del self.rx[0]
+        if len(self.rx) < 4 or len(self.rx) < 2 + self.rx[1] or self.rx[3] != 0x2E:
+            return super().handle()
+        op, n, off = struct.unpack_from(">BBH", self.rx, 4)
+        del self.rx[:2 + self.rx[1]]
+        res = bytes(4)
+        if op == 0:
+            self.events.append("open")
+            res = struct.pack(">BBH", 0, 0, len(self.nvm))
+        elif op == 1:
+            data = self.nvm[off:off + n]
+            end = off + n >= len(self.nvm) // (2 if self.short else 1)
+            res = struct.pack(">BBH", 0xFF if end else 0, len(data), off) + data
+        elif op == 3:
+            self.events.append("close")
+        return bytes([cr.ZW_ACK]) + _zw_res(0x2E, res)
+
+
 def _zw_res(func, params):
     body = bytes([len(params) + 3, 0x01, func]) + params
     c = 0xFF
@@ -648,6 +877,289 @@ class Detect(unittest.TestCase):
             cr.pulse_reset = real
             fake.close()
         self.assertIsNone(r["detected"])
+
+
+class Bg22Bootloader(unittest.TestCase):
+    def setUp(self):
+        self.msgs = []
+
+    def test_dfu_boot_event_parse(self):
+        self.assertEqual(cr.bgapi_cmd(1, 1, b"\x01").hex(" "), "20 01 01 01 01")
+        self.assertEqual(cr.bgapi_cmd(0, 0, b"\x00").hex(" "), "20 01 00 00 00")
+        word = struct.unpack_from("<I", Bg22Dfu.DFU_BOOT, 4)[0]
+        self.assertEqual(cr._bgapi_bootloader_version(word), "1.10.3")
+
+    def test_detect_in_dfu(self):
+        fake = Bg22Dfu(mode="dfu")
+        try:
+            radio = next(r for r in cr.RADIOS if r.key == "efr32bg22")
+            d = cr.detect_radio(radio, fake.path, cr.ProbeContext(), force=True)["detected"]
+        finally:
+            fake.close()
+        self.assertEqual(d["protocol"], "bgapi-dfu")
+        self.assertEqual(fake.events, [])  # detection must not leave DFU
+
+    def test_enter_and_leave_from_stock(self):
+        fake = Bg22Dfu()
+        try:
+            v = cr.enter_bootloader_efr32bg22(fake.path, self.msgs.append)
+            self.assertEqual(cr._bgapi_bootloader_version(v), "1.10.3")
+            cr.leave_bootloader_efr32bg22(fake.path, self.msgs.append)
+        finally:
+            fake.close()
+        self.assertEqual(fake.events, ["bootloader", "app"])
+
+    def test_enter_when_already_in_dfu(self):
+        fake = Bg22Dfu(mode="dfu")
+        try:
+            self.assertEqual(cr.enter_bootloader_efr32bg22(fake.path, self.msgs.append), 0)
+        finally:
+            fake.close()
+        self.assertEqual(fake.events, [])
+        self.assertTrue(any("already" in m for m in self.msgs), self.msgs)
+
+    def test_enter_and_leave_from_hci_rcp(self):
+        fake = Bg22Dfu(app="hci")
+        try:
+            cr.enter_bootloader_efr32bg22(fake.path, self.msgs.append)
+            cr.leave_bootloader_efr32bg22(fake.path, self.msgs.append)
+        finally:
+            fake.close()
+        self.assertEqual(fake.events, ["bootloader", "app"])
+        self.assertTrue(any("0xFC18" in m for m in self.msgs), self.msgs)
+
+    def test_leave_without_application_stays_in_dfu(self):
+        fake = Bg22Dfu(app="none", mode="dfu")
+        try:
+            with self.assertRaisesRegex(cr.FlashError, "missing or invalid"):
+                cr.leave_bootloader_efr32bg22(fake.path, self.msgs.append)
+        finally:
+            fake.close()
+
+    @contextlib.contextmanager
+    def hatch(self, fake, pulsed=True):
+        """Route escape_hatch_efr32bg22 into the simulator."""
+        real = cr.escape_hatch_efr32bg22
+
+        def fake_hatch(path):
+            self.assertEqual(path, fake.path)
+            if pulsed:
+                os.write(fake.master, fake.hatch())
+            return pulsed
+        cr.escape_hatch_efr32bg22 = fake_hatch
+        try:
+            yield
+        finally:
+            cr.escape_hatch_efr32bg22 = real
+
+    def test_silent_chip_falls_back_to_the_hatch(self):
+        fake = SilentRadio()
+        try:
+            with self.hatch(fake, pulsed=False):
+                with self.assertRaisesRegex(cr.FlashError, "nRESET could not be pulsed"):
+                    cr.enter_bootloader_efr32bg22(fake.path, self.msgs.append)
+        finally:
+            fake.close()
+
+    def test_hatch_from_hci_rcp(self):
+        fake = Bg22Dfu(app="hci")
+        try:
+            with self.hatch(fake):
+                cr.enter_bootloader_efr32bg22(fake.path, self.msgs.append, via="hatch")
+        finally:
+            fake.close()
+        self.assertEqual(fake.events, ["hatch"])
+        self.assertEqual(fake.mode, "dfu")
+
+    def test_hatch_ignored_by_stock_app(self):
+        fake = Bg22Dfu()
+        try:
+            with self.hatch(fake):
+                with self.assertRaisesRegex(cr.FlashError, "does not have the hatch"):
+                    cr.enter_bootloader_efr32bg22(fake.path, self.msgs.append, via="hatch")
+        finally:
+            fake.close()
+
+    def test_escape_hatch_order(self):
+        calls = []
+        real = cr.fcntl.ioctl, cr.pulse_reset, cr.BG22_HATCH_HOLD_S, cr.BG22_HATCH_LEAD_S
+        cr.fcntl.ioctl = lambda fd, req, *a: calls.append(
+            {cr.TIOCSBRK: "break on", cr.TIOCCBRK: "break off"}.get(req, req))
+        cr.pulse_reset = lambda line: calls.append(("reset", line)) or True
+        cr.BG22_HATCH_HOLD_S = cr.BG22_HATCH_LEAD_S = 0
+        fake = SilentRadio()
+        try:
+            self.assertTrue(cr.escape_hatch_efr32bg22(fake.path))
+        finally:
+            fake.close()
+            cr.fcntl.ioctl, cr.pulse_reset, cr.BG22_HATCH_HOLD_S, cr.BG22_HATCH_LEAD_S = real
+        calls = [c for c in calls if c in ("break on", "break off") or isinstance(c, tuple)]
+        self.assertEqual(calls, ["break on", ("reset", ("gpio2", 18)), "break off"])
+
+    def test_cli_bootloader_and_run(self):
+        import io
+        fake = Bg22Dfu()
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc1 = cr.main(["bootloader", "efr32bg22", "--port", fake.path, "--force"])
+                rc2 = cr.main(["run", "efr32bg22", "--port", fake.path, "--force"])
+        finally:
+            fake.close()
+        self.assertEqual((rc1, rc2), (0, 0), out.getvalue())
+        self.assertEqual(fake.events, ["bootloader", "app"])
+
+    def test_cli_bootloader_via_hatch(self):
+        import io
+        fake = Bg22Dfu(app="hci")
+        out = io.StringIO()
+        try:
+            with self.hatch(fake), contextlib.redirect_stdout(out):
+                rc = cr.main(["bootloader", "efr32bg22", "--via", "hatch",
+                              "--port", fake.path, "--force"])
+        finally:
+            fake.close()
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(fake.events, ["hatch"])
+
+
+def bg22_gbl(vector_last=True, size=1000) -> bytes:
+    return gbl.make_gbl(bg22_app_image(size), 0x6000, 0x58000, (0x20000000, 0x20008000),
+                        vector_last=vector_last)
+
+
+def gbl_from_chunks(chunks) -> bytes:
+    import zlib
+    out = gbl.tag(gbl.TAG_HEADER, struct.pack("<II", 0x03000000, 0))
+    out += gbl.tag(gbl.TAG_APP, bytes(28))
+    for addr, data in chunks:
+        out += gbl.tag(gbl.TAG_PROG, struct.pack("<I", addr) + data)
+    out += struct.pack("<II", gbl.TAG_END, 4)
+    return out + struct.pack("<I", zlib.crc32(out))
+
+
+class Bg22Gbl(unittest.TestCase):
+    def test_vector_last_accepted(self):
+        info = cr.check_gbl_efr32bg22(bg22_gbl())
+        self.assertEqual(info.tags, ["header", "application", "program", "program", "end"])
+
+    def refuse(self, image, why):
+        with self.assertRaisesRegex(cr.FlashError, why):
+            cr.check_gbl_efr32bg22(image)
+
+    def test_plain_image_refused(self):
+        self.refuse(bg22_gbl(vector_last=False), "reset vector last")
+
+    def test_erase_program_refused(self):
+        self.refuse(make_gbl(bytes(100)), "does not allow: erase-program")
+
+    def test_outside_app_area_refused(self):
+        img = bg22_app_image()
+        self.refuse(gbl_from_chunks([(0x6000, img[:4] + b"\xff" * 4 + img[8:]),
+                                     (0x0, b"\x00" * 4), (0x6004, img[4:8])]),
+                    "outside the application area")
+        self.refuse(gbl_from_chunks([(0x6000, img[:4] + b"\xff" * 4 + img[8:]),
+                                     (0x57ff0, b"\x00" * 32), (0x6004, img[4:8])]),
+                    "outside the application area")
+
+    def test_vector_written_early_refused(self):
+        img = bg22_app_image()
+        self.refuse(gbl_from_chunks([(0x6000, img), (0x6004, img[4:8])]), "erased")
+        self.refuse(gbl_from_chunks([(0x6000, img[:4] + b"\xff" * 4 + img[8:]),
+                                     (0x6004, img[4:8]), (0x6004, img[4:8])]),
+                    "a second time")
+
+    def test_erased_vector_at_the_end_refused(self):
+        img = bg22_app_image()
+        self.refuse(gbl_from_chunks([(0x6000, img[:4] + b"\xff" * 4 + img[8:]),
+                                     (0x6004, b"\xff" * 4)]), "reset vector")
+
+    def test_signed_header_refused(self):
+        g = bytearray(bg22_gbl())
+        struct.pack_into("<I", g, 12, 0x100)
+        import zlib
+        struct.pack_into("<I", g, len(g) - 4, zlib.crc32(bytes(g[:-4])))
+        self.refuse(bytes(g), "header type")
+
+
+class Bg22Flash(unittest.TestCase):
+    def setUp(self):
+        self.msgs = []
+
+    def flash(self, fake, image):
+        try:
+            cr.flash_efr32bg22(fake.path, image, self.msgs.append)
+        finally:
+            fake.close()
+
+    def test_from_stock(self):
+        image = bg22_gbl(size=5000)
+        fake = Bg22Dfu()
+        self.flash(fake, image)
+        self.assertEqual(fake.events, ["bootloader", "installed", "app"])
+        self.assertEqual(bytes(fake.flash[:5000]), bg22_app_image(5000))
+        # The reset vector stayed erased until the last tag.
+        self.assertEqual(fake.vectors, [b"\xff" * 4, struct.pack("<I", 0x6101)])
+        self.assertTrue(any("application started" in m for m in self.msgs), self.msgs)
+
+    def test_from_bootloader_without_app(self):
+        fake = Bg22Dfu(app="none", mode="dfu")
+        self.flash(fake, bg22_gbl())
+        self.assertEqual(fake.events, ["installed", "app"])
+
+    def test_power_cut_leaves_chip_in_dfu(self):
+        image = bg22_gbl(size=5000)
+        packets = (len(image) + 127) // 128
+        erased_cuts = []
+        for cut in range(1, packets):
+            fake = Bg22Dfu(cut_after=cut)
+            orig = cr.bgapi_wait
+            # Shorter timeouts: the fake goes silent after the cut.
+            cr.bgapi_wait = lambda p, e, c, i, t: orig(p, e, c, i, min(t, 0.3))
+            try:
+                with self.assertRaisesRegex(cr.FlashError, "stays in DFU"):
+                    self.flash(fake, image)
+            finally:
+                cr.bgapi_wait = orig
+            # Power comes back. Before the first program tag lands nothing has
+            # been written and the old application is intact; after it, the
+            # reset vector stays erased and the bootloader stays in DFU.
+            if fake.flash[:8] == struct.pack("<II", 0x20008000, 0x6101) and not fake.vectors:
+                self.assertEqual(fake.flash[:8], struct.pack("<II", 0x20008000, 0x6101))
+                continue
+            self.assertTrue(fake.vector_erased(), f"cut after packet {cut}")
+            self.assertEqual(fake._boot_app(), Bg22Dfu.DFU_BOOT)
+            erased_cuts.append(cut)
+        self.assertTrue(erased_cuts)
+
+    def test_bad_crc_stays_in_dfu(self):
+        g = bytearray(bg22_gbl())
+        g[-1] ^= 1
+        fake = Bg22Dfu(app="none", mode="dfu")
+        real = cr.check_gbl_efr32bg22
+        cr.check_gbl_efr32bg22 = lambda data: None  # let the bootloader judge it
+        try:
+            with self.assertRaisesRegex(cr.FlashError, "0x0b03.*stays in DFU"):
+                self.flash(fake, bytes(g))
+        finally:
+            cr.check_gbl_efr32bg22 = real
+        self.assertEqual(fake.mode, "dfu")
+
+    def test_cli_flash(self):
+        import io, tempfile
+        fake = Bg22Dfu()
+        with tempfile.NamedTemporaryFile(suffix=".gbl") as f:
+            f.write(bg22_gbl())
+            f.flush()
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cr.main(["flash", "efr32bg22", f.name, "--port", fake.path,
+                                  "--yes", "--force"])
+            finally:
+                fake.close()
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("installed", fake.events)
 
 
 class Gbl(unittest.TestCase):
@@ -846,6 +1358,167 @@ class Flash(unittest.TestCase):
         self.assertIn("100%", out.getvalue())
         self.assertIn("version 1.15.3", out.getvalue())
         self.assert_received(fake)
+
+    def only_stock(self, fake, chip="efr32mg12", image=None):
+        import io, tempfile
+        real, cr.pulse_reset = cr.pulse_reset, lambda line, low_s=0.05: True
+        out = io.StringIO()
+        with tempfile.NamedTemporaryFile(suffix=".gbl") as f:
+            f.write(image or self.IMAGE)
+            f.flush()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cr.main(["flash", chip, f.name, "--port", fake.path,
+                                  "--force", "--yes", "--only-stock"])
+            finally:
+                cr.pulse_reset = real
+                fake.close()
+        return rc, out.getvalue()
+
+    def test_only_stock_flashes_stock(self):
+        fake = FuturehomeDfu()
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 0, out)
+        self.assert_received(fake)
+
+    def test_only_stock_resumes_in_bootloader(self):
+        fake = FuturehomeDfu(mode="boot")
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 0, out)
+        self.assert_received(fake)
+
+    def test_only_stock_leaves_ncp_alone(self):
+        fake = EzspDfu()
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("left alone", out)
+        self.assertEqual(fake.events, [])
+
+    def test_only_stock_does_not_flash_silent_chip(self):
+        fake = EzspDfu(hung=True)
+        rc, out = self.only_stock(fake)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not flashed", out)
+        self.assertEqual(fake.events, [])
+
+    def test_only_stock_bg22(self):
+        for kw, events in (({}, True), ({"app": "none", "mode": "dfu"}, True),
+                           ({"app": "hci"}, False)):
+            with self.subTest(**kw):
+                fake = Bg22Dfu(**kw)
+                rc, out = self.only_stock(fake, "efr32bg22", bg22_gbl())
+                self.assertEqual(rc, 0, out)
+                self.assertEqual("Flashed in" in out, events, out)
+                self.assertEqual("left alone" in out, not events, out)
+
+    def test_only_stock_bg22_without_version_is_not_flashed(self):
+        class NoBootEvent(StockBgapi):
+            BOOT = b""
+        fake = NoBootEvent()
+        rc, out = self.only_stock(fake, "efr32bg22", bg22_gbl())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not flashed", out)
+
+
+class NvmBackup(unittest.TestCase):
+    @staticmethod
+    def reader_gbl(addr=0):
+        img = bytearray(gbl.tag(gbl.TAG_HEADER, struct.pack("<II", 0x03000000, 0)))
+        img += gbl.tag(gbl.TAG_APP, bytes(12) + b"cube-nvm-reader\x00")
+        img += gbl.tag(gbl.TAG_PROG, struct.pack("<I", addr) + bytes(5000))
+        img += struct.pack("<II", gbl.TAG_END, 4)
+        return bytes(img) + struct.pack("<I", cr.zlib.crc32(img))
+
+    def backup(self, fake, *extra, image=None, chip="efr32mg12"):
+        """(exit status, output, backup or None)"""
+        import io, tempfile
+        real, cr.pulse_reset = cr.pulse_reset, lambda line, low_s=0.05: True
+        out = io.StringIO()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                path, reader = os.path.join(d, "nvm.bin"), os.path.join(d, "reader.gbl")
+                with open(reader, "wb") as f:
+                    f.write(image or self.reader_gbl())
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cr.main(["nvm-backup", chip, path, "--port", fake.path, "--force",
+                                  "--yes", "--reader", reader, *extra])
+                data = None
+                if os.path.exists(path):
+                    self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                    with open(path, "rb") as f:
+                        data = f.read()
+                self.assertFalse(os.path.exists(path + ".tmp"))
+        finally:
+            cr.pulse_reset = real
+            fake.close()
+        return rc, out.getvalue(), data
+
+    def test_mg12_from_stock(self):
+        fake = Mg12WithReader()
+        rc, out, data = self.backup(fake, "--only-stock")
+        self.assertEqual((rc, data), (0, fake.nvm), out)
+        self.assertEqual(fake.events[0], "bootloader")
+
+    def test_mg12_resumes_with_reader_running(self):
+        fake = Mg12WithReader(reader=True)
+        rc, out, data = self.backup(fake, "--only-stock")
+        self.assertEqual((rc, data), (0, fake.nvm), out)
+        self.assertEqual(fake.events, [])
+
+    def test_mg12_differing_reads_give_no_backup(self):
+        rc, out, data = self.backup(Mg12WithReader(reader=True, flip=True))
+        self.assertEqual((rc, data), (1, None), out)
+        self.assertIn("differ", out)
+
+    def test_mg12_ncp_left_alone(self):
+        fake = EzspDfu()
+        rc, out, data = self.backup(fake, "--only-stock")
+        self.assertEqual((rc, data), (0, None), out)
+        self.assertEqual(fake.events, [])
+
+    def test_mg12_reader_must_not_touch_nvm3(self):
+        fake = Mg12WithReader()
+        rc, out, data = self.backup(fake, image=self.reader_gbl(0xF7000 - 4096))
+        self.assertEqual((rc, data), (2, None), out)
+        self.assertEqual(fake.events, [])
+
+    def test_only_stock_flash_replaces_the_reader(self):
+        import io, tempfile
+        fake = Mg12WithReader(reader=True)
+        out = io.StringIO()
+        with tempfile.NamedTemporaryFile(suffix=".gbl") as f:
+            f.write(Flash.IMAGE)
+            f.flush()
+            try:
+                with contextlib.redirect_stdout(out):
+                    rc = cr.main(["flash", "efr32mg12", f.name, "--port", fake.path,
+                                  "--force", "--yes", "--only-stock"])
+            finally:
+                fake.close()
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(bytes(fake.received[:len(Flash.IMAGE)]), Flash.IMAGE)
+
+    def test_gbl_with_nvm3(self):
+        nvm = bytes(range(256)) * 144
+        tags = gbl.read_tags(cr.gbl_with_nvm3(Flash.IMAGE, nvm))  # checks the CRC
+        self.assertEqual(gbl.prog_chunks(tags),
+                         [(0xF7000, nvm)] + gbl.prog_chunks(gbl.read_tags(Flash.IMAGE)))
+        with self.assertRaises(cr.FlashError):
+            cr.gbl_with_nvm3(Flash.IMAGE, nvm[:-1])
+        with self.assertRaises(cr.FlashError):
+            cr.gbl_with_nvm3(self.reader_gbl(0xF7000), nvm)
+
+    def test_zwave(self):
+        fake = ZwaveNvm()
+        rc, out, data = self.backup(fake, chip="zgm130s")
+        self.assertEqual((rc, data), (0, fake.nvm), out)
+        self.assertEqual(fake.events, ["open", "close"] * 2)
+
+    def test_zwave_short_read_closes_and_fails(self):
+        fake = ZwaveNvm(short=True)
+        rc, out, data = self.backup(fake, chip="zgm130s")
+        self.assertEqual((rc, data), (1, None), out)
+        self.assertEqual(fake.events, ["open", "close"])
 
 
 if __name__ == "__main__":

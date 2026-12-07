@@ -29,7 +29,10 @@ on a private repo is a much smaller machine.
 
 1. Actions → **Build image**. Leave `version_suffix` empty to ship `MAJOR.MINOR`
    (for example `19.0`). A later rebuild of that same minor uses a suffix such
-   as `1`, which ships `19.0.1`.
+   as `1`, which ships `19.0.1`. A prerelease uses `0-alpha.1` (also `beta` or
+   `rc`), which ships `19.0.0-alpha.1`. Other forms are rejected, because
+   Supervisor cannot compare them and the update fails. Prereleases sort below
+   `19.0`, so a device already on `19.0` is not offered them.
 2. Actions → **Release OS**. Pass the build run id. The workflow downloads
    upstream `stable.json`, `beta.json`, and `dev.json`, sets
    `hassos.cube2v0-eu` and the OTA URL, and publishes a full release (not a
@@ -55,5 +58,7 @@ The data partition is not rewritten.
    `patches/operating-system/`) for kernel / U-Boot / path drift. The overlaid
    `haos-supervisor` replaces Supervisor's version URL; if that string moves,
    the device refuses to start Supervisor until the script is updated.
+   The board's `images-os.cfg` is a copy of the upstream genimage file plus one
+   `exec-post` line. Carry over any upstream change to it.
 
 The local build itself is [Building](building.md).

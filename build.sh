@@ -20,6 +20,14 @@ OVERLAY_DIR="${ROOT_DIR}/haos-overlay/buildroot-external"
 PATCH_DIR="${ROOT_DIR}/patches/operating-system"
 OUTPUT_DIR="${ROOT_DIR}/output"
 BOARD_TARGET="cube2v0_eu"
+# Radio firmware for the first boot after a full flash, as
+# CHIP/PROJECT/NAME=FILE: the project under tools/radio/firmware, and the file
+# in /usr/lib/cube2v0-eu/radio. Each CHIP.gbl there is written to its chip.
+RADIO_FIRMWARE=(
+  efr32bg22/hci-rcp/cube-hci-rcp=efr32bg22.gbl
+  efr32mg12/ezsp-ncp/cube-ezsp-ncp=efr32mg12.gbl
+  efr32mg12/nvm-reader/cube-nvm-reader=nvm-reader/efr32mg12.gbl
+)
 
 # True when running inside our builder image. Prefer the env var; also detect
 # /.dockerenv because some entrypoints drop the environment via sudo.
@@ -369,10 +377,6 @@ apply_version_suffix() {
   [[ "${VERSION_SUFFIX_SET}" -eq 1 ]] || return 0
   local meta="${OS_DIR}/buildroot-external/meta"
   [[ -f "${meta}" ]] || die "Missing ${meta}"
-  if [[ -n "${VERSION_SUFFIX_OVERRIDE}" \
-      && ! "${VERSION_SUFFIX_OVERRIDE}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
-    die "VERSION_SUFFIX must be empty or made of letters, numbers, '.', '_', '+', '-' (got ${VERSION_SUFFIX_OVERRIDE})"
-  fi
   local shown="${VERSION_SUFFIX_OVERRIDE}"
   [[ -n "${shown}" ]] || shown="<empty>"
   log "Setting VERSION_SUFFIX=${shown} in operating-system meta for this build"
@@ -394,12 +398,14 @@ apply_version_suffix() {
   mv "${tmp}" "${meta}"
 }
 
+# Supervisor must be able to order the resulting version, or the OTA crashes.
+# Keep in step with scripts/merge-update-channel.sh.
 validate_version_suffix() {
   [[ "${VERSION_SUFFIX_SET}" -eq 1 ]] || return 0
-  if [[ -n "${VERSION_SUFFIX_OVERRIDE}" \
-      && ! "${VERSION_SUFFIX_OVERRIDE}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
-    die "VERSION_SUFFIX must be empty or made of letters, numbers, '.', '_', '+', '-' (got ${VERSION_SUFFIX_OVERRIDE})"
-  fi
+  [[ -n "${VERSION_SUFFIX_OVERRIDE}" ]] || return 0
+  local num='(0|[1-9][0-9]*)'
+  [[ "${VERSION_SUFFIX_OVERRIDE}" =~ ^${num}(-(alpha|beta|rc)\.${num})?$ ]] \
+    || die "VERSION_SUFFIX must be empty, N, or N-alpha.N / N-beta.N / N-rc.N, for example 1 or 0-alpha.4 (got ${VERSION_SUFFIX_OVERRIDE})"
 }
 
 require_os_submodule() {
@@ -519,6 +525,39 @@ install_host_ssh_key() {
   chmod 644 "${rootfs}/usr/lib/cube2v0-eu/host-ssh.pub"
 }
 
+# Compile the radio firmware. Runs on the host, since it uses its own Docker
+# image.
+build_radio_firmware() {
+  [[ "${SKIP_BUILD}" -eq 0 ]] || return 0
+  local entry project
+  for entry in "${RADIO_FIRMWARE[@]}"; do
+    project="${entry%%=*}"
+    project="${project%/*}"
+    log "Building radio firmware ${project}"
+    "${ROOT_DIR}/tools/radio/firmware/build.sh" "${project}"
+  done
+}
+
+# Copy the radio firmware and flashing tool into this build's rootfs overlay,
+# for /usr/libexec/cube2v0-eu-radio-firstboot.
+install_radio_firmware() {
+  local dest="${OS_DIR}/buildroot-external/board/cube-2v0-eu/rootfs-overlay/usr/lib/cube2v0-eu/radio"
+  local entry path gbl
+  mkdir -p "${dest}"
+  install -m 644 "${ROOT_DIR}/tools/radio/cube_radio.py" "${dest}/cube_radio.py"
+  for entry in "${RADIO_FIRMWARE[@]}"; do
+    path="${entry%%=*}"
+    gbl="${ROOT_DIR}/tools/radio/firmware/out/${path}.gbl"
+    if [[ ! -f "${gbl}" ]]; then
+      [[ "${SKIP_BUILD}" -eq 0 ]] \
+        || { log "${path%/*} not built; leaving it out (--skip-build)"; continue; }
+      die "Missing ${gbl}; on the host, run tools/radio/firmware/build.sh ${path%/*}"
+    fi
+    mkdir -p "$(dirname "${dest}/${entry#*=}")"
+    install -m 644 "${gbl}" "${dest}/${entry#*=}"
+  done
+}
+
 # HAOS Makefile forces O=$(BUILDDIR)/$(O) when O is on the command line, so pass
 # a path relative to operating-system/. Target must be a Docker *named* volume
 # (not a host bind mount): virtiofs/shared folders have sub-second clock skew
@@ -571,6 +610,7 @@ run_inside_container() {
   apply_os_patches
   copy_overlay
   install_host_ssh_key
+  install_radio_firmware
   apply_version_suffix
 
   mkdir -p "${CACHE_DIR}"
@@ -656,6 +696,7 @@ run_on_host_docker() {
   [[ "${uid}" -ne 0 ]] || die "Run as a non-root user (Docker will map your UID into the container)"
 
   mkdir -p "${CACHE_DIR}" "${OUTPUT_DIR}"
+  build_radio_firmware
 
   local host_ca_bundle="${CACHE_DIR}/cube2v0-host-ca-bundle.crt"
   prepare_host_ca_bundle "${host_ca_bundle}"
@@ -725,12 +766,14 @@ run_native_enter() {
   if os_is_dirty && [[ "${FORCE}" -eq 0 ]]; then
     die "operating-system submodule is dirty; pass --force or clean it"
   fi
+  build_radio_firmware
   if [[ "${NO_RESTORE}" -eq 0 ]]; then
     trap restore_os EXIT
   fi
   apply_os_patches
   copy_overlay
   install_host_ssh_key
+  install_radio_firmware
   apply_version_suffix
   if [[ "${CLEAN_BUILD}" -eq 1 ]]; then
     rm -rf "${OS_DIR}/output"

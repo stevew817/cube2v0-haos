@@ -7,7 +7,8 @@ on:
         description: >-
           HAOS VERSION_SUFFIX for this build. Empty ships MAJOR.MINOR
           (for example 19.0). A later rebuild of the same minor uses a
-          suffix such as 1 (19.0.1).
+          suffix such as 1 (19.0.1). A prerelease uses 0-alpha.1
+          (19.0.0-alpha.1).
         required: false
         default: ""
       clean_build:

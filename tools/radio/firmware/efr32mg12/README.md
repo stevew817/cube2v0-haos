@@ -78,6 +78,30 @@ Its way back into the bootloader is EZSP `launchStandaloneBootloader`
 (`0x008F`) with mode 1; Gecko SDK 4.4 ignores mode 0. The escape hatch below
 works as well.
 
+- **EZSP `launchStandaloneBootloader`** (`0x008F`) with mode 1. Gecko SDK 4.4
+  ignores mode 0.
+- **Escape hatch.** If the host holds PA4 low (GPIO1_A3 on the SoC side)
+  across a reset, the NCP reboots into the bootloader. The check is the first
+  thing in `main()`, before any initialisation, so it works even if the SDK's
+  init or EZSP would hang. PA4 is pulled up
+  only during the check, so it reads high unless the host drives it. See
+  [`common/cube_escape_hatch.c`](common/cube_escape_hatch.c).
+
+Either way the chip ends up in the Futurehome bootloader (ping answers
+`0x98`), and `cube_radio.py flash` can flash it from there.
+
+### `nvm-reader`
+
+A 5 KB bare-metal image that `cube_radio.py nvm-backup efr32mg12` puts on the
+chip to read the NVM3 area. It has no radio code and no code that writes flash.
+A GBL flash erases only the pages it writes, so this image at `0x0` leaves NVM3
+as the previous firmware left it.
+
+It speaks the Futurehome AA framing at 115200 baud without flow control. It
+reads only `0xF7000`–`0x100000`. Both ways back into the bootloader work:
+Futurehome command `0x0006`, and the escape hatch, which is checked before the
+UART is set up.
+
 ### `ot-rcp`
 
 This is an OpenThread RCP: an 802.15.4 radio that the host drives over Spinel,

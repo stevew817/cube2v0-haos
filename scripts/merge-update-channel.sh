@@ -16,8 +16,11 @@ if [[ -z "${VERSION}" || -z "${OUT_DIR}" ]]; then
   echo "Usage: $0 VERSION OUT_DIR" >&2
   exit 1
 fi
-if [[ ! "${VERSION}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
-  echo "ERROR: version must be letters, numbers, '.', '_', '+', or '-'" >&2
+# Supervisor must be able to order this version, or the OTA crashes.
+# Keep in step with validate_version_suffix in build.sh.
+num='(0|[1-9][0-9]*)'
+if [[ ! "${VERSION}" =~ ^${num}\.${num}(\.${num}(-(alpha|beta|rc)\.${num})?)?$ ]]; then
+  echo "ERROR: version must look like 18.5, 18.5.1, or 18.5.0-alpha.4 (got ${VERSION})" >&2
   exit 1
 fi
 

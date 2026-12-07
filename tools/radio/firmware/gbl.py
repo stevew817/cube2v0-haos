@@ -26,6 +26,12 @@ create
   --flash-end  first address past the application's flash
   --ram        RAM range the initial SP must fall in
   --erase      also erase this page-aligned flash range, typically NVM3
+  --vector-last
+               write the image with its reset vector (word 1) left erased,
+               then the reset vector alone in a last PROG tag. A bootloader
+               that writes in place (BGAPI UART DFU on the EFR32BG22) then
+               sees an erased reset vector until the very end, and stays in
+               DFU if the upload stops early. Needs a page-aligned --base.
 
   There is no erase tag among the original four, so --erase writes a PROG
   tag of 0xFF bytes over the range, ahead of the image. A Gecko bootloader
@@ -203,7 +209,17 @@ def tag(tag_id: int, body: bytes) -> bytes:
     return struct.pack("<II", tag_id, len(body)) + body
 
 
-def make_gbl(img: bytes, base: int, flash_end: int, ram: tuple[int, int], erase=()) -> bytes:
+def vector_last_chunks(img: bytes, base: int) -> list[tuple[int, bytes]]:
+    """The image with its reset vector left erased, then the reset vector on
+    its own. The bootloader erases a page only when a write starts on a page
+    boundary, so the second write lands on the erased word without erasing
+    anything; until it does, the reset vector reads 0xFFFFFFFF and the Gecko
+    bootloader stays in DFU at the next reset."""
+    return [(base, img[:4] + b"\xff" * 4 + img[8:]), (base + 4, img[4:8])]
+
+
+def make_gbl(img: bytes, base: int, flash_end: int, ram: tuple[int, int], erase=(),
+             vector_last: bool = False) -> bytes:
     app_data = check_image(img, base, flash_end, ram)
     check_erase(erase, base, len(img), flash_end)
     out = tag(TAG_HEADER, struct.pack("<II", GBL_VERSION, 0))
@@ -212,7 +228,9 @@ def make_gbl(img: bytes, base: int, flash_end: int, ram: tuple[int, int], erase=
     # stop before touching the application currently on the chip.
     for start, end in erase:
         out += tag(TAG_PROG, struct.pack("<I", start) + b"\xff" * (end - start))
-    out += tag(TAG_PROG, struct.pack("<I", base) + img)
+    chunks = vector_last_chunks(img, base) if vector_last else [(base, img)]
+    for addr, data in chunks:
+        out += tag(TAG_PROG, struct.pack("<I", addr) + data)
     out += struct.pack("<II", TAG_END, 4)
     return out + struct.pack("<I", zlib.crc32(out))
 
@@ -221,14 +239,16 @@ def cmd_create(args) -> None:
     img = open(args.image, "rb").read()
     if len(img) % 4:
         img += b"\xff" * (4 - len(img) % 4)
-    gbl = make_gbl(img, args.base, args.flash_end, args.ram, args.erase)
+    gbl = make_gbl(img, args.base, args.flash_end, args.ram, args.erase, args.vector_last)
     # Read it back: what the parser sees must be exactly what was meant.
-    expected = [(s, b"\xff" * (e - s)) for s, e in args.erase] + [(args.base, img)]
+    expected = [(s, b"\xff" * (e - s)) for s, e in args.erase]
+    expected += vector_last_chunks(img, args.base) if args.vector_last else [(args.base, img)]
     if prog_chunks(read_tags(gbl)) != expected:
         raise SystemExit("internal error: the written GBL does not read back as intended")
     open(args.out, "wb").write(gbl)
     erased = "".join(f", erasing {s:#x}-{e:#x}" for s, e in args.erase)
-    print(f"{args.out}: {len(gbl)} bytes from a {len(img)}-byte image at {args.base:#x}{erased}")
+    last = ", reset vector written last" if args.vector_last else ""
+    print(f"{args.out}: {len(gbl)} bytes from a {len(img)}-byte image at {args.base:#x}{erased}{last}")
 
 
 # ---------------------------------------------------------------- info
@@ -300,6 +320,9 @@ def main(argv=None) -> None:
     c.add_argument("--ram", type=num_range, required=True, help="RAM range START:END for the initial SP")
     c.add_argument("--erase", type=num_range, action="append", default=[],
                    help="also erase this page-aligned range START:END (repeatable)")
+    c.add_argument("--vector-last", action="store_true",
+                   help="write the reset vector in a last, separate PROG tag, so an "
+                        "interrupted upload leaves it erased (bootloader stays in DFU)")
     c.add_argument("image", help="flat image (.bin)")
     c.add_argument("out", help="GBL to write")
     c.set_defaults(func=cmd_create)

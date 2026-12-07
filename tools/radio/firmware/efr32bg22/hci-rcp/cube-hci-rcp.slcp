@@ -1,0 +1,62 @@
+# Bluetooth HCI RCP (Link Layer only, HCI over H4 on the UART) for the
+# Cube-2v0-EU's EFR32BG22, so BlueZ on the host can use it as hci0. Based on
+# Gecko SDK 4.4.6 app/bluetooth/example/bt_rcp, with:
+# - no flow control: only TX/RX are wired (PA05 TX, PA06 RX on USART0);
+# - no board_control (not a Silicon Labs board);
+# - DCDC in bypass: whether the board has the DCDC inductor is not known (the
+#   stock app's DCDC set-up was not kept), and
+#   bypass, the chip's reset state, is safe either way;
+# - the UART-break escape hatch on PA06 before sl_system_init()
+#   (cube_escape_hatch.c, docs/ai/updating-to-bluetooth-HCI.md).
+# The Silicon Labs controller keeps vendor command 0xFC18 (enter bootloader).
+project_name: cube-hci-rcp
+package: Bluetooth
+label: Cube-2v0-EU Bluetooth HCI RCP
+description: >
+  Bluetooth controller over HCI (H4, UART 115200 8N1, no flow control) with
+  a boot-time escape hatch into the Gecko bootloader.
+quality: experimental
+
+component:
+  - id: bluetooth_hci_uart
+  - id: uartdrv_usart
+    instance:
+      - vcom
+  - id: sl_system
+  - id: bluetooth_controller
+  - id: bluetooth_feature_connection
+  - id: bluetooth_feature_legacy_advertiser
+  - id: bluetooth_feature_extended_advertiser
+  - id: bluetooth_feature_periodic_advertiser
+  - id: bluetooth_feature_connection_phy_update
+  - id: bluetooth_feature_legacy_scanner
+  - id: bluetooth_feature_extended_scanner
+  - id: device_init
+  - id: bootloader_interface
+
+source:
+  - path: main.c
+  - path: cube_escape_hatch.c
+
+include:
+  - path: .
+    file_list:
+      - path: cube_escape_hatch.h
+
+configuration:
+  - name: SL_HEAP_SIZE
+    value: "11000"
+  - name: SL_BT_CONTROLLER_BUFFER_MEMORY
+    value: 7168
+  - name: SL_BT_CONFIG_USER_ADVERTISERS
+    value: 2
+  - name: SL_UARTDRV_USART_VCOM_FLOW_CONTROL_TYPE
+    value: uartdrvFlowControlNone
+  - name: SL_UARTDRV_USART_VCOM_BAUDRATE
+    value: 115200
+  - name: SL_DEVICE_INIT_DCDC_BYPASS
+    value: 1
+  - name: SL_PSA_KEY_USER_SLOT_COUNT
+    value: "0"
+    condition:
+      - psa_crypto
