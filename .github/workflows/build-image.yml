@@ -40,6 +40,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Check that the radio app is published
+        run: ./scripts/check-radio-app-image.sh
+
       - name: Install signing key
         env:
           RAUC_SIGNING_KEY: ${{ secrets.RAUC_SIGNING_KEY }}

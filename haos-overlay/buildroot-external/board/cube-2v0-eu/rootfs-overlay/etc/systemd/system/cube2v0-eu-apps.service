@@ -1,0 +1,11 @@
+[Unit]
+Description=List the Cube's own apps in Home Assistant
+Before=haos-supervisor.service
+RequiresMountsFor=/mnt/data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/cube2v0-eu-apps
+
+[Install]
+WantedBy=multi-user.target

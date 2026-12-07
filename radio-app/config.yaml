@@ -1,0 +1,22 @@
+# Shipped in the OS image and copied to the Supervisor's local apps at boot.
+# The version is also the container's tag on GHCR: raise it with every change
+# to this folder (see README.md).
+name: Cube Radios
+version: "1.0.0"
+slug: cube_radio
+description: Switch the firmware on the Cube's radios, and download their backups
+url: https://github.com/stevew817/cube2v0-haos/tree/main/radio-app
+image: ghcr.io/stevew817/cube2v0-eu-radio-app
+arch:
+  - aarch64
+startup: application
+boot: manual
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:radio-tower
+panel_title: Cube Radios
+# Starts cube2v0-eu-radio-switch@.service on the host, which does the work.
+host_dbus: true
+# Radio backups and uploads pass through here. They hold network keys.
+backup_exclude:
+  - transfer/*

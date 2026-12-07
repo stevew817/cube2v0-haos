@@ -1,0 +1,10 @@
+# Firmware that /usr/sbin/cube-radio can put on the radios. Image paths are
+# relative to this directory; build.sh puts the images there (RADIO_FIRMWARE).
+#
+# NAME|CHIP|DETECTED AS|IMAGE|UPDATE IMAGE|TITLE|SETTINGS
+#   DETECTED AS   what /usr/sbin/cube2v0-eu-radios calls this firmware
+#   IMAGE         for switching to it; may erase what the chip stores
+#   UPDATE IMAGE  for a chip that already runs it; keeps what the chip stores
+zigbee|efr32mg12|ezsp|efr32mg12.gbl|switch/efr32mg12-zigbee-update.gbl|Zigbee (ZHA, Zigbee2MQTT)|115200 baud, hardware flow control. ZHA: radio type EZSP. Zigbee2MQTT: adapter ember.
+thread|efr32mg12|spinel|switch/efr32mg12-thread.gbl|switch/efr32mg12-thread.gbl|Thread (OpenThread Border Router)|460800 baud, hardware flow control.
+bluetooth|efr32bg22|hci-rcp|efr32bg22.gbl|efr32bg22.gbl|Bluetooth|Home Assistant finds the adapter by itself.

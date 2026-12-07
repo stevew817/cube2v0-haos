@@ -138,6 +138,11 @@ detect_efr32mg12() {
         r=$(probe "$port" "$baud" -crtscts "7e 81 02 01 c5 b2 7e" 0.6)
         if reply_has "$r" "81 06 01"; then echo spinel; return; fi
     done
+    # The factory firmware and its bootloader, once nothing else answered:
+    # their ping, answered with a status byte.
+    r=$(probe "$port" 115200 -crtscts "aa 00 20 00 36" 0.6)
+    if reply_has "$r" "40 00 98"; then echo futurehome-bootloader; return; fi
+    if reply_has "$r" "40 00 04"; then echo futurehome; return; fi
     echo unknown
 }
 

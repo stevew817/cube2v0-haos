@@ -702,6 +702,76 @@ class ZwaveNvm(StockZwave):
         return bytes([cr.ZW_ACK]) + _zw_res(0x2E, res)
 
 
+def zw_backup(version=(0, 11, 7, 0), tail=b""):
+    """A Z-Wave NVM image: 24 NVM3 pages, the version object in one of them."""
+    h = 7 + 4 | 0x50000 << 7
+    obj = struct.pack("<I", h | (27 - bin(h).count("1")) << 27) + bytes(version)
+    page = cr.NVM3_PAGE_MAGIC + bytes(range(16))
+    pages = [(page + (obj if i == 6 else b"")).ljust(2048, b"\xff") for i in range(24)]
+    data = b"".join(pages)
+    return data[:len(data) - len(tail)] + tail
+
+
+class ZwaveFlash(StockZwave):
+    """The NVM as real flash, with zpal_nvm_backup_write() from Gecko SDK
+    4.4.6: which page a write erases, and writes that only clear bits. The
+    page after the NVM is there too. `drop` loses that many write answers,
+    `stuck` ignores writes, and `open` starts as if a run was interrupted."""
+
+    KEYS = b"K" * 2048
+
+    def __init__(self, nvm, drop=0, stuck=False, open=False):
+        self.flash = bytearray(nvm + self.KEYS)
+        self.drop, self.stuck, self.open, self.events = drop, stuck, open, []
+        super().__init__()
+
+    def write(self, off, data):
+        end = off + len(data)
+        if off % 2048 == 0:
+            self.flash[off:off + 2048] = b"\xff" * 2048
+        elif off // 2048 != end // 2048:
+            page = end // 2048 * 2048
+            self.flash[page:page + 2048] = b"\xff" * 2048
+        for i, b in enumerate(data):
+            self.flash[off + i] &= b
+
+    def handle(self):
+        while self.rx and self.rx[0] in (cr.ZW_ACK, cr.ZW_NAK):
+            del self.rx[0]
+        if len(self.rx) < 4 or len(self.rx) < 2 + self.rx[1]:
+            return b""
+        func, params = self.rx[3], bytes(self.rx[4:1 + self.rx[1]])
+        if func not in (0x2E, 0x10, 0x08):
+            return super().handle()
+        del self.rx[:2 + self.rx[1]]
+        ack = bytes([cr.ZW_ACK])
+        if func != 0x2E:
+            self.events.append({0x10: "rf-off", 0x08: "reset"}[func])
+            return ack + (_zw_res(func, b"\x01") if func == 0x10 else b"")
+        op, n, off = struct.unpack_from(">BBH", params)
+        res = bytes(4)
+        if op == 0:
+            res = struct.pack(">BBH", 0, 0, 0 if self.open else cr.ZW_NVM_SIZE)
+            self.open = True
+        elif op == 1:
+            end = off + n >= cr.ZW_NVM_SIZE
+            res = struct.pack(">BBH", 0xFF if end else 0, n, off) + self.flash[off:off + n]
+        elif op == 2:
+            if self.events[-1] != "write":
+                self.events.append("write")
+            if not self.stuck:
+                self.write(off, params[4:4 + n])
+            if self.drop and off == 4096:
+                self.drop -= 1
+                return ack
+            res = struct.pack(">BBH", 0, n, off)
+        elif op == 3:
+            self.open = False
+            if self.events[-1:] == ["write"]:
+                self.events.append("close")
+        return ack + _zw_res(0x2E, bytes(res))
+
+
 def _zw_res(func, params):
     body = bytes([len(params) + 3, 0x01, func]) + params
     c = 0xFF
@@ -1519,6 +1589,81 @@ class NvmBackup(unittest.TestCase):
         rc, out, data = self.backup(fake, chip="zgm130s")
         self.assertEqual((rc, data), (1, None), out)
         self.assertEqual(fake.events, ["open", "close"])
+
+
+class ZwaveRestore(unittest.TestCase):
+    OLD = zw_backup(tail=b"\x00" * 900)  # what is on the chip ends in data
+
+    def restore(self, fake, backup):
+        """(exit status, output, saved NVM or None)"""
+        import io, tempfile
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            path, save = os.path.join(d, "in.bin"), os.path.join(d, "save.bin")
+            with open(path, "wb") as f:
+                f.write(backup)
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cr.main(["nvm-restore", "zgm130s", path, "--save", save, "--port",
+                                  fake.path, "--force", "--yes"])
+            finally:
+                fake.close()
+            saved = None
+            if os.path.exists(save):
+                with open(save, "rb") as f:
+                    saved = f.read()
+        self.assertEqual(fake.flash[cr.ZW_NVM_SIZE:], fake.KEYS, "page after the NVM")
+        return rc, out.getvalue(), saved
+
+    def check(self, fake, new, attempts=1):
+        rc, out, saved = self.restore(fake, new)
+        self.assertEqual((rc, saved), (0, self.OLD), out)
+        self.assertEqual(fake.flash[:cr.ZW_NVM_SIZE], new)
+        self.assertEqual(fake.events, ["rf-off"] + ["write", "close"] * attempts + ["reset"])
+
+    def test_restore(self):
+        self.check(ZwaveFlash(self.OLD), zw_backup())
+
+    def test_end_of_the_last_page(self):
+        self.check(ZwaveFlash(self.OLD), zw_backup(tail=b"\x01\xff\xff\xff\xff"))
+
+    def test_lost_answer_is_retried(self):
+        self.check(ZwaveFlash(self.OLD, drop=1), zw_backup(), attempts=2)
+
+    def test_after_an_interrupted_run(self):
+        self.check(ZwaveFlash(self.OLD, open=True), zw_backup())
+
+    def test_no_restart_on_a_bad_nvm(self):
+        fake = ZwaveFlash(self.OLD, stuck=True)
+        rc, out, _ = self.restore(fake, zw_backup())
+        self.assertEqual(rc, 1)
+        self.assertIn("INCOMPLETE", out)
+        self.assertNotIn("reset", fake.events)
+
+    def test_refusals_write_nothing(self):
+        good = zw_backup()
+        damaged = bytearray(good)
+        damaged[6 * 2048 + 20] ^= 1
+        for bad, words in ((self.OLD, "Z-Wave JS"), (zw_backup(tail=b"\x00"), "Z-Wave JS"),
+                           (zw_backup(tail=b"\x00\xff"), "Z-Wave JS"),
+                           (good[:-2048], "49152 bytes"), (b"\xff" * 49152, "not a ZGM130S"),
+                           (bytes(damaged), "damaged"), (zw_backup((3, 18, 7, 0)), "7.18.3")):
+            fake = ZwaveFlash(self.OLD)
+            rc, out, _ = self.restore(fake, bad)
+            self.assertNotEqual(rc, 0, words)
+            self.assertIn(words, out)
+            self.assertEqual((fake.events, fake.flash[:49152]), ([], self.OLD))
+
+    def test_same_nvm_is_left_alone(self):
+        fake = ZwaveFlash(zw_backup())
+        rc, out, _ = self.restore(fake, zw_backup())
+        self.assertEqual((rc, fake.events), (0, []), out)
+
+    def test_the_fake_shows_the_hazard(self):
+        fake = ZwaveFlash(self.OLD)
+        fake.close()
+        fake.write(cr.ZW_NVM_SIZE - 32, bytes(32))
+        self.assertNotEqual(fake.flash[cr.ZW_NVM_SIZE:], fake.KEYS)
 
 
 if __name__ == "__main__":

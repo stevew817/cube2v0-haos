@@ -1,0 +1,13 @@
+[Unit]
+Description=Radio firmware request %i
+Documentation=file:///usr/sbin/cube-radio
+After=docker.service cube2v0-eu-radio-firstboot.service cube2v0-eu-radios.service
+# The app asks for the status each time its page opens.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/cube-radio service %i
+# A Z-Wave restore takes about 5 minutes, and up to 3 attempts. Stopping it
+# halfway can break the chip.
+TimeoutStartSec=30min

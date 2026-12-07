@@ -27,6 +27,11 @@ Image builds are meant to run after this repo is public, on the free
 `ubuntu-latest` runner (4 cores, 16 GB RAM, about 90 GB free). The same label
 on a private repo is a much smaller machine.
 
+The [radio app](../radio-app/README.md)'s container must be on GHCR and public
+before an image lists it. **Publish radio app** runs when a change to
+`radio-app/` reaches `main`, and **Build image** stops if the container is
+missing.
+
 1. Actions → **Build image**. Leave `version_suffix` empty to ship `MAJOR.MINOR`
    (for example `19.0`). A later rebuild of that same minor uses a suffix such
    as `1`, which ships `19.0.1`. A prerelease uses `0-alpha.1` (also `beta` or
