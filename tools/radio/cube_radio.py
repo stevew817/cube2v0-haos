@@ -9,6 +9,7 @@
     cube_radio.py bootloader efr32bg22 [--via auto|hatch] [-v]
     cube_radio.py run efr32bg22 [-v]
     cube_radio.py nvm-backup zgm130s OUT.bin [-v]
+    cube_radio.py nvm-restore zgm130s BACKUP.bin --save CURRENT.bin [--yes] [-v]
     cube_radio.py nvm-backup efr32mg12 OUT.bin --reader cube-nvm-reader.gbl [--yes] [-v]
     cube_radio.py flash efr32mg12 STOCK.gbl --nvm3 BACKUP.bin [--yes] [-v]
 
@@ -43,6 +44,7 @@ import json
 import os
 import re
 import select
+import signal
 import struct
 import sys
 import termios
@@ -1561,40 +1563,154 @@ def flash_efr32bg22(port_path: str, image: bytes, say: Callable[[str], None],
 # --------------------------------------------------------------------------
 
 ZW_FUNC_NVM_BACKUP_RESTORE = 0x2E
-ZW_NVM_OPEN, ZW_NVM_READ, ZW_NVM_CLOSE = 0, 1, 3
+ZW_FUNC_RF_RECEIVE_MODE = 0x10
+ZW_FUNC_SOFT_RESET = 0x08
+ZW_NVM_OPEN, ZW_NVM_READ, ZW_NVM_WRITE, ZW_NVM_CLOSE = 0, 1, 2, 3
 ZW_NVM_CHUNK = 32
+ZW_NVM_SIZE = 0xC000
+NVM3_PAGE = 0x800
+NVM3_PAGE_HEADER = 20
+NVM3_PAGE_MAGIC = bytes.fromhex("01009ab2")
+ZW_PROTOCOL_VERSION_KEY = 0x50000
+
+
+def zw_nvm(port: SerialPort, op: int, length: int = 0, offset: int = 0,
+           data: bytes = b"") -> bytes:
+    r = zw_request(port, ZW_FUNC_NVM_BACKUP_RESTORE, timeout=2.0,
+                   params=bytes([op, length]) + struct.pack(">H", offset) + data)
+    if r is None or len(r) < 4:
+        raise FlashError(f"Z-Wave NVM: no answer to operation {op} at offset {offset}")
+    return r
+
+
+def zw_nvm_open(port: SerialPort) -> int:
+    """Open the NVM and return its size. The radio is off until the close."""
+    port.write(bytes([ZW_ACK]))  # settle a frame the module may be waiting on
+    r = zw_nvm(port, ZW_NVM_OPEN)
+    if r[0] == 0 and r[2:4] == b"\0\0":
+        # Left open by an interrupted run: the module then reports no size.
+        zw_nvm(port, ZW_NVM_CLOSE)
+        r = zw_nvm(port, ZW_NVM_OPEN)
+    if r[0] != 0:
+        raise FlashError(f"Z-Wave NVM: open failed with status 0x{r[0]:02x}")
+    return struct.unpack_from(">H", r, 2)[0]
 
 
 def zw_nvm_backup(port: SerialPort) -> bytes:
     """Read the controller's whole NVM (network, nodes, keys) with
     FUNC_ID_NVM_BACKUP_RESTORE (0x2E), as zw_programmer -r does. The radio
     is off between open and close; close is always sent."""
-    def nvm(op: int, length: int = 0, offset: int = 0) -> bytes:
-        r = zw_request(port, ZW_FUNC_NVM_BACKUP_RESTORE, timeout=2.0,
-                       params=bytes([op, length]) + struct.pack(">H", offset))
-        if r is None or len(r) < 4:
-            raise FlashError(f"NVM backup: no answer to operation {op} at offset {offset}")
-        return r
-
-    port.write(bytes([ZW_ACK]))  # settle a frame the module may be waiting on
-    r = nvm(ZW_NVM_OPEN)
-    if r[0] != 0:
-        raise FlashError(f"NVM backup: open failed with status 0x{r[0]:02x}")
-    size = struct.unpack_from(">H", r, 2)[0]
+    size = zw_nvm_open(port)
     data = bytearray()
     try:
         while len(data) < size:
-            r = nvm(ZW_NVM_READ, min(ZW_NVM_CHUNK, size - len(data)), len(data))
+            r = zw_nvm(port, ZW_NVM_READ, min(ZW_NVM_CHUNK, size - len(data)), len(data))
             if r[0] not in (0x00, 0xFF):  # 0xFF: end of file
                 raise FlashError(f"NVM backup: read at {len(data)} failed with status 0x{r[0]:02x}")
             data += r[4:4 + r[1]]
             if r[0] == 0xFF or not r[1]:
                 break
     finally:
-        nvm(ZW_NVM_CLOSE)
+        zw_nvm(port, ZW_NVM_CLOSE)
     if not size or len(data) != size:
         raise FlashError(f"NVM backup: got {len(data)} of {size} bytes")
     return bytes(data)
+
+
+def nvm3_objects(page: bytes):
+    """(key, data) of each object in an NVM3 page, as @zwave-js/nvmedit reads
+    them. Raises FlashError at the first damaged header."""
+    off = NVM3_PAGE_HEADER
+    while off + 4 <= len(page):
+        h = int.from_bytes(page[off:off + 4], "little")
+        if h == 0xFFFFFFFF:
+            return
+        kind, head, bits = h & 0x7F, 4, 27
+        size = {2: 204}.get(kind, max(kind - 7, 0))  # 2: a counter
+        if kind in (0, 1):  # large: the length is in a second word
+            h = int.from_bytes(page[off:off + 8], "little")
+            size, head, bits = (h >> 32) & 0x3FFFFFF, 8, 58
+        # The Berger code on top counts the zeros in the bits below it.
+        zeros = bits - bin(h & ((1 << bits) - 1)).count("1")
+        if h >> bits != zeros or off + head + size > len(page):
+            raise FlashError("damaged NVM3 data")
+        yield (h >> 7) & 0xFFFFF, page[off + head:off + head + size]
+        off += head + (size + 3 & ~3)
+
+
+def check_zw_nvm(data: bytes) -> str:
+    """Check that a backup can be written back, and return the protocol
+    version it belongs to.
+
+    The last word must be blank. Writing it makes the firmware erase the flash
+    page after the NVM, which can hold the bootloader's keys (Z-Wave JS warns
+    about this too). There is deliberately no way around this check."""
+    if len(data) != ZW_NVM_SIZE:
+        raise FlashError(f"a ZGM130S backup is {ZW_NVM_SIZE} bytes, not {len(data)}")
+    versions = set()
+    for off in range(0, len(data), NVM3_PAGE):
+        page = data[off:off + NVM3_PAGE]
+        if page[:4] != NVM3_PAGE_MAGIC:
+            raise FlashError(f"not a ZGM130S backup: no NVM3 page at 0x{off:x}")
+        versions |= {bytes(v) for key, v in nvm3_objects(page) if key == ZW_PROTOCOL_VERSION_KEY}
+    if len(versions) != 1 or len(min(versions)) != 4:
+        raise FlashError("can't tell which Z-Wave firmware version this backup is from")
+    if data[-4:] != b"\xff" * 4:
+        raise FlashError("this backup uses the very end of the NVM, which is not safe to "
+                         "write back as it is. Restore it with Z-Wave JS, which converts it")
+    patch, minor, major, _format = min(versions)
+    return f"{major}.{minor}.{patch}"
+
+
+def zw_nvm_write(port: SerialPort, data: bytes, say: Callable[[str], None]) -> None:
+    """Write a backup that passed check_zw_nvm(). In order from the start: the
+    firmware erases each page when a write reaches it. The blank end is left
+    out, so no write reaches the end of the NVM. Every page has a header, so
+    the last one is still erased."""
+    used = len(data.rstrip(b"\xff")) + 3 & ~3
+    if len(data) != ZW_NVM_SIZE or used >= ZW_NVM_SIZE:
+        raise FlashError("refusing to write the end of the NVM")
+    size = zw_nvm_open(port)
+    try:
+        if size != len(data):
+            raise FlashError(f"the chip's NVM is {size} bytes, not {len(data)}")
+        for off in range(0, used, ZW_NVM_CHUNK):
+            chunk = data[off:min(off + ZW_NVM_CHUNK, used)]
+            r = zw_nvm(port, ZW_NVM_WRITE, len(chunk), off, chunk)
+            if r[0] != 0 or r[1] != len(chunk):
+                raise FlashError(f"NVM restore: write at {off} failed with status 0x{r[0]:02x}")
+            if off % 0x1000 == 0:
+                say(f"  {100 * off // used:3d}%  block {off // ZW_NVM_CHUNK}")
+    finally:
+        zw_nvm(port, ZW_NVM_CLOSE)
+
+
+def zw_nvm_restore(port: SerialPort, data: bytes, say: Callable[[str], None]) -> None:
+    """Write, read back, and only then restart the chip: its firmware keeps
+    running meanwhile, so a bad write can be repeated. Restarting on a half-written NVM might leave it silent."""
+    if zw_request(port, ZW_FUNC_RF_RECEIVE_MODE, params=b"\0") != b"\x01":
+        raise FlashError("could not turn the Z-Wave radio off; nothing was written")
+    for attempt in range(1, 4):
+        try:
+            say(f"writing the backup, attempt {attempt}")
+            zw_nvm_write(port, data, say)
+            say("reading it back")
+            if zw_nvm_backup(port) == data:
+                break
+            say("the NVM differs from the backup")
+        except FlashError as e:
+            say(str(e))
+    else:
+        raise FlashError("THE Z-WAVE NVM IS INCOMPLETE. Keep the hub powered, leave Z-Wave JS "
+                         "stopped, and run the restore again")
+    say("the NVM matches the backup; restarting the chip")
+    port.write(zw_frame(ZW_FUNC_SOFT_RESET))
+    deadline = time.monotonic() + 15
+    time.sleep(1.5)
+    while time.monotonic() < deadline:
+        if probe_zwave(port, ProbeContext()):
+            return
+    raise FlashError("the backup was written, but the chip does not answer after its restart")
 
 
 # The EFR32MG12's NVM3 area, the same in the stock firmware and our NCP
@@ -1936,6 +2052,66 @@ def cmd_nvm_backup(args, ap) -> int:
     return 0
 
 
+def cmd_nvm_restore(args, ap) -> int:
+    radio = next(r for r in RADIOS if r.key == args.chip)
+    try:
+        with open(args.backup, "rb") as f:
+            data = f.read()
+        version = check_zw_nvm(data)
+    except (OSError, FlashError) as e:
+        print(f"error: {e}. Nothing was written.", file=sys.stderr)
+        return 2
+    if os.path.exists(args.save):
+        print(f"error: {args.save} exists; not overwriting it", file=sys.stderr)
+        return 2
+    port_path = args.port or radio.find_port()
+    if port_path is None or not os.path.exists(port_path):
+        print(f"error: {radio.chip}: serial port not found", file=sys.stderr)
+        return 2
+    users = [u for u in port_users(port_path) if not u.endswith(f"(pid {os.getpid()})")]
+    if users and not args.force:
+        print(f"error: {port_path} is in use by {', '.join(users)}; stop it or pass --force",
+              file=sys.stderr)
+        return 2
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("error: not a terminal; pass --yes to restore without asking", file=sys.stderr)
+            return 2
+        if input("This replaces the Z-Wave network on the chip. Losing power meanwhile can "
+                 "break the chip for good. Type 'yes': ").strip() != "yes":
+            print("Nothing done.")
+            return 1
+
+    say = lambda m: print(m, flush=True)  # noqa: E731
+    handlers = {}
+    try:
+        with SerialPort(port_path, 115200) as port:
+            # The version comes from the running firmware, not from the chip's
+            # NVM, so that a restore can follow one that was interrupted.
+            now = probe_zwave(port, ProbeContext())
+            running = now and now.details.get("protocol_version")
+            if running != version:
+                raise FlashError(f"the backup is from Z-Wave {version}, but the chip runs "
+                                 f"{running or 'something else'}. Nothing was written")
+            say("saving what is on the chip now")
+            current = read_twice(lambda: zw_nvm_backup(port))
+            write_private(args.save, current)
+            if current == data:
+                say("The chip already holds this backup. Nothing was written.")
+                return 0
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                handlers[sig] = signal.signal(sig, signal.SIG_IGN)
+            zw_nvm_restore(port, data, say)
+    except (FlashError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    print("Restored.")
+    return 0
+
+
 def main(argv=None) -> int:
     global VERBOSE
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -1982,6 +2158,18 @@ def main(argv=None) -> int:
                    help="go ahead even if another process has the port open")
     n.add_argument("-v", "--verbose", action="store_true", help="hex dump traffic to stderr")
 
+    w = sub.add_parser("nvm-restore", help="write a backup of the Z-Wave NVM back. Z-Wave JS "
+                                           "is the better way")
+    w.add_argument("chip", choices=["zgm130s"], help="chip to write")
+    w.add_argument("backup", help="file made with nvm-backup")
+    w.add_argument("--save", metavar="OUT", required=True,
+                   help="first save the chip's current NVM here; must not exist")
+    w.add_argument("--port", metavar="PATH", help="override the chip's serial port")
+    w.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    w.add_argument("--force", action="store_true",
+                   help="go ahead even if another process has the port open")
+    w.add_argument("-v", "--verbose", action="store_true", help="hex dump traffic to stderr")
+
     b = sub.add_parser("bootloader", help="reboot a chip into its bootloader and leave it there")
     b.add_argument("chip", choices=["efr32bg22", "efr32mg12"], help="chip to switch")
     b.add_argument("--via", choices=["auto", "hatch"], default="auto",
@@ -2003,7 +2191,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     VERBOSE = args.verbose
     return {"detect": cmd_detect, "flash": cmd_flash, "bootloader": cmd_bootloader,
-            "run": cmd_run, "nvm-backup": cmd_nvm_backup}[args.cmd](args, ap)
+            "run": cmd_run, "nvm-backup": cmd_nvm_backup,
+            "nvm-restore": cmd_nvm_restore}[args.cmd](args, ap)
 
 
 if __name__ == "__main__":

@@ -5,16 +5,34 @@
 #   cube-radio set FIRMWARE [--yes] [--no-backup]   switch a radio to FIRMWARE
 #   cube-radio update FIRMWARE [--yes]              write this image's build of
 #                                                   the firmware it already runs
+#   cube-radio factory FILE.gbl [--nvm FILE | --no-nvm] [--yes]
+#                                                   put the factory Zigbee
+#                                                   firmware and network back
+#   cube-radio zwave-backup                         save the Z-Wave network
+#   cube-radio zwave-restore FILE [--yes]           write such a backup back
 #   cube-radio service REQUEST                      (from the systemd unit)
 #
 # `set` erases the network stored on the chip. `update` keeps it, and refuses
 # if the chip doesn't run FIRMWARE. FIRMWARE is a name from
 # /usr/lib/cube2v0-eu/radio/catalog.
 #
+# `factory` only takes files listed in /usr/lib/cube2v0-eu/radio/factory-firmware.
+# It also writes the NVM backup from the first boot, unless told otherwise.
+#
+# `zwave-restore` is a last resort: Z-Wave JS is the better way. The chip can't be
+# recovered if it goes wrong, so cube_radio.py refuses every backup that isn't
+# safe to write back as it is. See tools/radio/README.md.
+#
 # The Cube Radios app (radio-app/ in the repository) starts
-# cube2v0-eu-radio-switch@REQUEST.service over D-Bus, where REQUEST is status,
-# set:FIRMWARE or update:FIRMWARE. The answer is status.json in the app's data
-# folder, rewritten as the work proceeds.
+# cube2v0-eu-radio-switch@REQUEST.service over D-Bus. REQUEST is one of:
+#   status, set:FIRMWARE, update:FIRMWARE, zwave-backup
+#   zwave-restore:FILE         FILE is a backup on the hub, or `upload` for
+#                              transfer/zwave.bin
+#   export:FILE                copy a backup to the app's transfer folder
+#   factory:hub|upload|none    with transfer/firmware.gbl, and the NVM backup
+#                              from the hub, from transfer/nvm.bin, or none
+# The answer is status.json in the app's data folder, rewritten as the work
+# proceeds.
 #
 # Plain POSIX sh plus `local`: the host's shell is BusyBox ash.
 set -u
@@ -25,6 +43,8 @@ CATALOG=$RADIO_DIR/catalog
 BACKUP=$ROOT/mnt/overlay/cube2v0-eu/radio-backup
 STATE_DIR=$ROOT/run/cube2v0-eu
 APP_DATA=$ROOT/mnt/data/supervisor/apps/data/local_cube_radio
+TRANSFER=$APP_DATA/transfer     # kept out of Home Assistant's backups
+PENDING=$ROOT/mnt/overlay/cube2v0-eu/radio-firstboot-pending
 IMAGE=ghcr.io/home-assistant/aarch64-hassio-supervisor:latest
 CONTAINER=cube2v0-eu-radio-switch
 
@@ -32,8 +52,10 @@ RADIOS=$STATE_DIR/radios        # written by cube2v0-eu-radios
 JOB=$STATE_DIR/switch-job.json  # the last or current job
 LOG=$STATE_DIR/switch.log
 LOCK=$STATE_DIR/switch.lock
+WORK=$STATE_DIR/switch-work     # files given to `factory` and `zwave-restore`
+FACTORY_NVM=efr32mg12-nvm3.bin
 
-FW="" CHIP="" DETECTED="" SET_IMAGE="" UPDATE_IMAGE="" TITLE="" SETTINGS=""
+FW="" CHIP="" DETECTED="" SET_IMAGE="" UPDATE_IMAGE="" SETTINGS=""
 ACTION="" JOB_OPEN=0
 
 # --------------------------------------------------------------------------
@@ -49,6 +71,14 @@ catalog() {
     fi
 }
 
+# NAME SIZE TIME for each NVM backup on the hub.
+backups() {
+    local f
+    for f in "$BACKUP"/*.bin; do
+        [ -f "$f" ] && echo "$(basename "$f") $(stat -c '%s %Y' "$f")"
+    done
+}
+
 status_json() {
     local radios="" job=null
     [ -r "$RADIOS" ] && radios=$(cat "$RADIOS")
@@ -57,18 +87,22 @@ status_json() {
     if ! locked && [ "$(echo "$job" | jq -r '.state?')" = running ]; then
         job=$(echo "$job" | jq '.state = "failed" | .message = "Interrupted. Try again."')
     fi
-    jq -n --arg radios "$radios" --arg catalog "$(catalog)" --argjson job "$job" \
+    jq -n --arg radios "$radios" --arg backups "$(backups)" --arg catalog "$(catalog)" --argjson job "$job" \
         --arg log "$(tail -n 60 "$LOG" 2>/dev/null)" '
         ($radios | split("\n") | map(select(. != "") | split(" ")
             | {key: .[0], value: {port: .[1], firmware: .[2]}}) | from_entries) as $now
         | ($catalog | split("\n") | map(select(. != "") | split("|")
             | {name: .[0], chip: .[1], detected: .[2], title: .[5], settings: .[6]})) as $fw
-        | {radios: ($fw | group_by(.chip) | map(.[0].chip as $chip | {
+        | {radios: (($fw | group_by(.chip) | map(.[0].chip as $chip | {
               chip: $chip,
               port: ($now[$chip].port // null),
               firmware: ($now[$chip].firmware // "unknown"),
               options: map({name, title, settings,
-                            current: (.detected == $now[$chip].firmware)})})),
+                            current: (.detected == $now[$chip].firmware)})}))
+              + [{chip: "zgm130s", port: ($now.zgm130s.port // null),
+                  firmware: ($now.zgm130s.firmware // "unknown"), options: []}]),
+           backups: ($backups | split("\n") | map(select(. != "") | split(" ")
+              | {file: .[0], size: (.[1] | tonumber), time: (.[2] | tonumber)})),
            job: $job,
            log: ($log | split("\n") | map(select(. != "")))}'
 }
@@ -125,7 +159,7 @@ load_firmware() {
     local line
     line=$(catalog "$1")
     [ -n "$line" ] || return 1
-    IFS='|' read -r FW CHIP DETECTED SET_IMAGE UPDATE_IMAGE TITLE SETTINGS <<EOF
+    IFS='|' read -r FW CHIP DETECTED SET_IMAGE UPDATE_IMAGE _ SETTINGS <<EOF
 $line
 EOF
 }
@@ -134,6 +168,7 @@ radio_port() {
     local p
     case "$1" in
         efr32bg22) echo "$ROOT/dev/ttyS0" ;;
+        zgm130s) echo "$ROOT/dev/ttyS1" ;;
         efr32mg12)
             for p in "$ROOT"/dev/serial/by-id/usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_*-if00-port0; do
                 [ -e "$p" ] && { echo "$p"; return; }
@@ -161,7 +196,7 @@ check_port_free() {
     [ -n "$holders" ] || return 0
     hint="Stop it first."
     case " $holders " in
-        *" homeassistant "*) hint="Disable the integration that uses this radio (ZHA, for example) first." ;;
+        *" homeassistant "*) hint="Disable the integration that uses this radio (ZHA or Z-Wave, for example) first." ;;
         *" app_"*|*" addon_"*) hint="Stop that app first." ;;
     esac
     fail "The radio is in use by $holders. $hint"
@@ -172,6 +207,7 @@ cube_radio() {
     docker rm -f "$CONTAINER" > /dev/null 2>&1
     docker run --rm --name "$CONTAINER" --pull never --network none \
         --privileged -v /dev:/dev -v "$RADIO_DIR:/w:ro" -v "$BACKUP:/backup" \
+        -v "$WORK:/work:ro" \
         --entrypoint python3 "$IMAGE" -u /w/cube_radio.py "$@"
 }
 
@@ -182,7 +218,7 @@ cube_radio_logged() {
     { cube_radio "$@" 2>&1; echo $? > "$STATE_DIR/switch.rc"; } | while IFS= read -r line; do
         say "$line"
         case "$line" in
-            *%*block*) job running "Writing firmware: $(echo "$line" | awk '{print $1}')" ;;
+            *%*block*) job running "Writing: $(echo "$line" | awk '{print $1}')" ;;
         esac
     done
     return "$(cat "$STATE_DIR/switch.rc" 2>/dev/null || echo 1)"
@@ -203,9 +239,9 @@ backup_stock_zigbee() {
         efr32mg12:futurehome|efr32mg12:cube-nvm-reader) ;;
         *) return 0 ;;
     esac
-    [ ! -e "$BACKUP/efr32mg12-nvm3.bin" ] || return 0
+    [ ! -e "$BACKUP/$FACTORY_NVM" ] || return 0
     step "Backing up the factory Zigbee network"
-    cube_radio_logged nvm-backup efr32mg12 /backup/efr32mg12-nvm3.bin \
+    cube_radio_logged nvm-backup efr32mg12 "/backup/$FACTORY_NVM" \
         --reader /w/nvm-reader/efr32mg12.gbl --yes \
         || fail "The factory Zigbee network could not be backed up. Try again, or skip the backup with: cube-radio set $FW --no-backup"
 }
@@ -219,13 +255,13 @@ finish() {
         job failed "Interrupted. Try again."
         JOB_OPEN=0
     fi
+    rm -rf "$WORK"
     systemctl restart cube2v0-eu-radios.service
     publish
 }
 
-# run_job ACTION BACKUP: ACTION is set or update, for the loaded firmware.
-run_job() {
-    local image now proto result
+# begin ACTION: start a job. Only one runs at a time.
+begin() {
     ACTION=$1
     exec 9>"$LOCK"
     flock -n 9 || fail "Another radio is being switched. Wait for it to finish."
@@ -233,9 +269,42 @@ run_job() {
     trap finish EXIT
     trap 'exit 1' INT TERM
     : > "$LOG"
-    mkdir -p "$BACKUP"
-    chmod 700 "$BACKUP"
+    rm -rf "$WORK"
+    mkdir -p "$BACKUP" "$WORK"
+    chmod 700 "$BACKUP" "$WORK"
+}
 
+end() {
+    say "Done. $1"
+    job "done" "Done. $1"
+    JOB_OPEN=0
+}
+
+# The protocol the chip answers with, as cube_radio.py names it.
+detect() {
+    local now
+    now=$(cube_radio detect --radio "$CHIP" --json 2>>"$LOG")
+    now=$(echo "$now" | jq -r '.[0].detected.protocol // "unknown"' 2>/dev/null)
+    echo "${now:-unknown}"
+}
+
+# write_firmware NAME DETECTED IMAGE [OPTION...]
+write_firmware() {
+    local name=$1 want=$2 image=$3 result
+    shift 3
+    step "Writing firmware"
+    cube_radio_logged flash "$CHIP" "$image" "$@" --yes \
+        || fail "Writing the firmware failed. Try again: the radio can still be written to."
+    # cube_radio.py succeeds if anything answers afterwards.
+    result=$(awk '$1 == "protocol:" {p = $2} END {print p}' "$LOG")
+    [ "$(state_name "$result")" = "$want" ] \
+        || fail "The radio answers as ${result:-unknown} after writing the $name firmware."
+}
+
+# run_job ACTION BACKUP: ACTION is set or update, for the loaded firmware.
+run_job() {
+    local image proto
+    begin "$1"
     image=$SET_IMAGE
     [ "$ACTION" = update ] && image=$UPDATE_IMAGE
     [ -f "$RADIO_DIR/$image" ] || fail "This OS image doesn't include $image."
@@ -243,29 +312,88 @@ run_job() {
     step "Checking the radio"
     [ "$CHIP" = efr32bg22 ] && systemctl stop cube2v0-eu-hci-uart@ttyS0.service
     check_port_free
-    now=$(cube_radio detect --radio "$CHIP" --json 2>>"$LOG")
-    proto=$(echo "$now" | jq -r '.[0].detected.protocol // "unknown"' 2>/dev/null)
-    say "The $CHIP runs: ${proto:-unknown}"
+    proto=$(detect)
+    say "The $CHIP runs: $proto"
     if [ "$ACTION" = update ]; then
         [ "$(state_name "$proto")" = "$DETECTED" ] \
-            || fail "The radio doesn't run the $FW firmware (found: ${proto:-unknown}). Nothing was written."
+            || fail "The radio doesn't run the $FW firmware (found: $proto). Nothing was written."
     else
         [ "$(state_name "$proto")" != "$DETECTED" ] \
             || fail "The radio already runs the $FW firmware. Nothing was written. Use update to write it again."
         [ "$2" = no ] || backup_stock_zigbee "$proto"
     fi
 
-    step "Writing firmware"
-    cube_radio_logged flash "$CHIP" "/w/$image" --yes \
-        || fail "Writing the firmware failed. Try again: the radio can still be written to."
-    # cube_radio.py succeeds if anything answers afterwards.
-    result=$(awk '$1 == "protocol:" {p = $2} END {print p}' "$LOG")
-    [ "$(state_name "$result")" = "$DETECTED" ] \
-        || fail "The radio answers as ${result:-unknown} after writing the $FW firmware."
+    write_firmware "$FW" "$DETECTED" "/w/$image"
+    end "$SETTINGS"
+}
 
-    say "Done. $TITLE: $SETTINGS"
-    job "done" "Done. $SETTINGS"
-    JOB_OPEN=0
+# An NVM3 area: 18 pages, each starting with NVM3's version and magic.
+is_mg12_nvm() {
+    local i=0
+    [ "$(stat -c %s "$1")" = 36864 ] || return 1
+    while [ "$i" -lt 18 ]; do
+        [ "$(dd if="$1" bs=2048 skip="$i" count=1 2>/dev/null | od -An -v -tx1 -N4 | tr -d ' ')" = 01009ab2 ] || return 1
+        i=$((i + 1))
+    done
+}
+
+# run_factory FIRMWARE NVM: NVM is a file, or empty to leave the NVM alone.
+run_factory() {
+    local sum version
+    FW=factory CHIP=efr32mg12
+    begin factory
+    # Copies, so what is checked is what gets written.
+    cp "$1" "$WORK/firmware.gbl" || fail "The factory firmware file is missing."
+    [ -z "$2" ] || cp "$2" "$WORK/nvm.bin" || fail "The NVM backup is missing."
+    rm -f "$TRANSFER/firmware.gbl" "$TRANSFER/nvm.bin"
+
+    sum=$(sha256sum "$WORK/firmware.gbl" | cut -d' ' -f1)
+    version=$(awk -v s="$sum" '$1 == s {print $2}' "$RADIO_DIR/factory-firmware")
+    [ -n "$version" ] || fail "This is not a factory firmware file this hub knows (SHA-256 $sum). Nothing was written."
+    [ -z "$2" ] || is_mg12_nvm "$WORK/nvm.bin" \
+        || fail "This is not a backup of the Zigbee radio. Nothing was written."
+
+    step "Checking the radio"
+    check_port_free
+    say "The $CHIP runs: $(detect)"
+    # A first-boot flash that is still being retried would replace it again.
+    [ ! -d "$PENDING" ] || touch "$PENDING/efr32mg12.done"
+    if [ -n "$2" ]; then
+        write_firmware factory futurehome /work/firmware.gbl --nvm3 /work/nvm.bin
+    else
+        write_firmware factory futurehome /work/firmware.gbl
+    fi
+    end "The Zigbee radio runs factory firmware $version. Home Assistant can't use it."
+}
+
+run_zwave_backup() {
+    local file
+    file=zgm130s-nvm-$(date +%Y%m%d-%H%M%S).bin
+    FW=zwave CHIP=zgm130s
+    begin zwave-backup
+    step "Checking the radio"
+    check_port_free
+    step "Reading the Z-Wave network. This takes about 2 minutes."
+    cube_radio_logged nvm-backup zgm130s "/backup/$file" \
+        || fail "The Z-Wave network could not be read. Nothing on the radio was changed."
+    end "Saved as $file."
+}
+
+# run_zwave_restore FILE
+run_zwave_restore() {
+    local save
+    save=zgm130s-nvm-$(date +%Y%m%d-%H%M%S).bin
+    FW=zwave CHIP=zgm130s
+    begin zwave-restore
+    cp "$1" "$WORK/zwave.bin" || fail "The Z-Wave backup is missing."
+    rm -f "$TRANSFER/zwave.bin"
+    step "Checking the radio"
+    check_port_free
+    step "Restoring the Z-Wave network. This takes about 5 minutes. Don't unplug or restart the hub."
+    trap '' INT TERM HUP    # for everything started from here too
+    cube_radio_logged nvm-restore zgm130s /work/zwave.bin --save "/backup/$save" --yes \
+        || fail "The Z-Wave restore failed: $(sed -n 's/^error: //p' "$LOG" | tail -n 1)"
+    end "The Z-Wave backup is on the radio. What was there before is saved as $save."
 }
 
 # --------------------------------------------------------------------------
@@ -276,17 +404,31 @@ usage() {
     echo "usage: cube-radio [status]" >&2
     echo "       cube-radio set FIRMWARE [--yes] [--no-backup]" >&2
     echo "       cube-radio update FIRMWARE [--yes]" >&2
+    echo "       cube-radio factory FILE.gbl [--nvm FILE | --no-nvm] [--yes]" >&2
+    echo "       cube-radio zwave-backup" >&2
+    echo "       cube-radio zwave-restore FILE [--yes]" >&2
     echo "FIRMWARE: $(catalog | cut -d'|' -f1 | tr '\n' ' ')" >&2
     exit 2
 }
 
 cmd_status() {
+    local file
     status_json | jq -r '.radios[] | "\(.chip): \(.firmware), port \(.port // "unknown")",
         (.options[] | "  \(if .current then "*" else " " end) \(.name)\t\(.title)")'
+    backups | while read -r file _; do echo "backup: $BACKUP/$file"; done
+}
+
+# confirm QUESTION...
+confirm() {
+    local answer
+    printf '%s\n' "$@" "Don't unplug the hub meanwhile."
+    printf "Type 'yes' to go on: "
+    read -r answer
+    [ "$answer" = yes ] || { echo "Nothing done."; exit 1; }
 }
 
 cmd_job() {
-    local action=$1 yes=0 backup=yes answer
+    local action=$1 yes=0 backup=yes
     shift
     if [ $# -eq 0 ] || ! load_firmware "$1"; then usage; fi
     shift
@@ -299,13 +441,51 @@ cmd_job() {
         shift
     done
     if [ "$yes" -eq 0 ]; then
-        echo "This writes the $FW firmware to the $CHIP. Don't unplug the hub meanwhile."
-        [ "$action" = set ] && echo "It ERASES any network stored on that radio."
-        printf "Type 'yes' to go on: "
-        read -r answer
-        [ "$answer" = yes ] || { echo "Nothing done."; exit 1; }
+        if [ "$action" = set ]; then
+            confirm "This writes the $FW firmware to the $CHIP." "It ERASES any network stored on that radio."
+        else
+            confirm "This writes the $FW firmware to the $CHIP."
+        fi
     fi
     run_job "$action" "$backup"
+}
+
+cmd_factory() {
+    local firmware=${1:-} nvm=$BACKUP/$FACTORY_NVM yes=0
+    [ -f "$firmware" ] || usage
+    shift
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1 ;;
+            --no-nvm) nvm="" ;;
+            --nvm) [ $# -ge 2 ] || usage; nvm=$2; shift ;;
+            *) usage ;;
+        esac
+        shift
+    done
+    [ -z "$nvm" ] || [ -f "$nvm" ] || fail "No NVM backup at $nvm. Pass --nvm FILE, or --no-nvm to go without."
+    [ "$yes" -eq 1 ] || confirm "This puts the factory firmware back on the Zigbee radio." \
+        "Home Assistant can't use it then, and the radio's current network is lost."
+    run_factory "$firmware" "$nvm"
+}
+
+cmd_zwave_restore() {
+    [ -f "${1:-}" ] || usage
+    case "$#:${2:-}" in
+        1:) confirm "Use Z-Wave JS to restore a backup if you can." \
+                "This replaces the network on the Z-Wave radio. Losing power meanwhile can break the radio for good." ;;
+        2:--yes) ;;
+        *) usage ;;
+    esac
+    run_zwave_restore "$1"
+}
+
+# export_backup FILE: hand a backup to the app, which deletes it once sent.
+export_backup() {
+    case "$1" in */*|.*|'') fail "bad file name: $1" ;; esac
+    [ -f "$BACKUP/$1" ] && [ -d "$APP_DATA" ] || fail "no such backup: $1"
+    mkdir -p "$TRANSFER"
+    ( umask 077; cp "$BACKUP/$1" "$TRANSFER/.$1.$$" ) && mv "$TRANSFER/.$1.$$" "$TRANSFER/$1"
 }
 
 # Any app with D-Bus access can send a request, so accept only known ones.
@@ -315,6 +495,14 @@ cmd_service() {
         set:*|update:*)
             load_firmware "${1#*:}" || fail "unknown firmware in request: $1"
             run_job "${1%%:*}" yes ;;
+        zwave-backup) run_zwave_backup ;;
+        zwave-restore:upload) run_zwave_restore "$TRANSFER/zwave.bin" ;;
+        zwave-restore:*/*) fail "bad file name in request: $1" ;;
+        zwave-restore:zgm130s-*.bin) run_zwave_restore "$BACKUP/${1#*:}" ;;
+        export:*) export_backup "${1#*:}" ;;
+        factory:hub) run_factory "$TRANSFER/firmware.gbl" "$BACKUP/$FACTORY_NVM" ;;
+        factory:upload) run_factory "$TRANSFER/firmware.gbl" "$TRANSFER/nvm.bin" ;;
+        factory:none) run_factory "$TRANSFER/firmware.gbl" "" ;;
         *) fail "unknown request: $1" ;;
     esac
 }
@@ -323,6 +511,9 @@ mkdir -p "$STATE_DIR"
 case "${1:-status}" in
     status) cmd_status ;;
     set|update) cmd_job "$@" ;;
+    factory) shift; cmd_factory "$@" ;;
+    zwave-backup) [ $# -eq 1 ] || usage; run_zwave_backup ;;
+    zwave-restore) shift; cmd_zwave_restore "$@" ;;
     service) [ $# -eq 2 ] || usage; cmd_service "$2" ;;
     *) usage ;;
 esac

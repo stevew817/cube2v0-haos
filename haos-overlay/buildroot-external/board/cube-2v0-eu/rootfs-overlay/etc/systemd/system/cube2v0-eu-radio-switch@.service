@@ -8,5 +8,6 @@ StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 ExecStart=/usr/sbin/cube-radio service %i
-# A factory Zigbee radio is backed up first, which takes a few minutes.
-TimeoutStartSec=15min
+# A Z-Wave restore takes about 5 minutes, and up to 3 attempts. Stopping it
+# halfway can break the chip.
+TimeoutStartSec=30min

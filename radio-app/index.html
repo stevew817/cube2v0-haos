@@ -18,6 +18,16 @@
   button { font: inherit; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--accent); background: none; color: var(--accent); cursor: pointer; white-space: nowrap; }
   button:disabled { opacity: .45; cursor: default; }
   .failed { color: var(--bad); }
+  h3 { font-size: 15px; margin: 0 0 4px; }
+  .extra { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; font-size: 14px; }
+  .extra p, .extra ol { margin: 6px 0; }
+  .extra label { display: block; margin: 10px 0; }
+  [hidden] { display: none !important; }
+  .extra input[type=file] { display: block; max-width: 100%; font: inherit; }
+  .file { display: flex; gap: 12px; justify-content: space-between; flex-wrap: wrap; }
+  a, summary { color: var(--accent); }
+  summary { cursor: pointer; }
+  code { overflow-wrap: anywhere; }
   pre { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow-y: auto; }
   dialog { max-width: 420px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--text); }
   dialog div { display: flex; gap: 8px; justify-content: flex-end; }
@@ -28,6 +38,52 @@
   <details><summary class="dim">Log</summary><pre id="log"></pre></details>
 </section>
 <main id="radios"><p class="dim">Asking the hub…</p></main>
+<!-- Moved into the radios' cards, so a redraw doesn't clear the file inputs. -->
+<div hidden>
+  <div id="extra-efr32mg12" class="extra">
+    <h3>Backups</h3>
+    <p><b>Zigbee:</b> back up and restore the network in ZHA or Zigbee2MQTT. <b>Thread:</b> the radio stores no network. It lives in Home Assistant and the OpenThread Border Router app.</p>
+    <p>From before the first boot replaced the factory firmware:</p>
+    <div id="files-efr32mg12"></div>
+    <details>
+      <summary>Go back to the factory Zigbee firmware</summary>
+      <p>Only useful before you put the Futurehome software back. Home Assistant can't use this firmware.</p>
+      <ol>
+        <li>Find the eMMC backup you made with <code>flash.sh backup</code> before installing Home Assistant OS. The firmware can't be downloaded anywhere, and isn't included here.</li>
+        <li>On Linux, take the firmware out of it:<br><code>debugfs -R "dump /var/lib/futurehome/zigbee-ad/firmware/gecko_ncp.gbl gecko_ncp.gbl" BACKUP_FOLDER/*-rootfs.img</code><br>On a Mac, run <code>brew install e2fsprogs</code> and use <code>$(brew --prefix e2fsprogs)/sbin/debugfs</code>.</li>
+        <li>Choose the file here. Only version 1.15.3 is accepted.</li>
+      </ol>
+      <label>Factory firmware (gecko_ncp.gbl) <input type="file" id="factory-gbl" accept=".gbl"></label>
+      <label>Factory network <select id="factory-nvm">
+        <option value="hub">Backup on this hub</option>
+        <option value="upload">Backup file I downloaded earlier</option>
+        <option value="none">Don't restore it</option>
+      </select></label>
+      <label id="nvm-label" hidden>Backup (efr32mg12-nvm3.bin) <input type="file" id="factory-bin" accept=".bin"></label>
+      <button id="factory">Write factory firmware</button>
+    </details>
+  </div>
+  <div id="extra-efr32bg22" class="extra">
+    <h3>Backups</h3>
+    <p>Nothing to back up: the radio stores no pairings. The hub's operating system keeps them, and Home Assistant keeps the devices' settings.</p>
+  </div>
+  <div id="extra-zgm130s" class="extra">
+    <h3>Backups</h3>
+    <p><b>Use Z-Wave JS for this if you can:</b> in Home Assistant, the Z-Wave integration can download and restore a backup. The copies here are an extra, for when Z-Wave JS isn't set up.</p>
+    <div id="files-zgm130s"></div>
+    <p><button id="zwave-backup">Back up now</button></p>
+    <p>Stop Z-Wave JS first. It takes about 2 minutes and changes nothing on the radio.</p>
+    <p><b>To restore one of these files, use Z-Wave JS.</b> It converts the file first, so it takes backups that can't be restored here.</p>
+    <details>
+      <summary>Restore without Z-Wave JS</summary>
+      <p><b>Losing power during a restore can break this radio for good.</b> There is no way to repair it.</p>
+      <p>Many backups are refused, because they aren't safe to write back unconverted. The file must also come from the same Z-Wave firmware version. What is on the radio now is saved first.</p>
+      <label>Backup <select id="zwave-file"></select></label>
+      <label id="zwave-label">Backup file <input type="file" id="zwave-bin" accept=".bin"></label>
+      <button id="zwave-restore">Restore</button>
+    </details>
+  </div>
+</div>
 <dialog id="confirm">
   <p id="question"></p>
   <div><button id="no">Cancel</button><button id="yes"></button></div>
@@ -45,27 +101,67 @@ function el(tag, text, cls) {
 }
 
 async function post(path, body) {
-  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const file = body instanceof File;
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": file ? "application/octet-stream" : "application/json" }, body: file ? body : JSON.stringify(body) });
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Request failed (" + r.status + ")");
 }
 
 function ask(action, option) {
-  $("question").textContent = action === "set"
+  confirmed(action === "set"
     ? "Switch this radio to " + option.title + "? This erases any network stored on it: devices paired with it must be paired again, unless you restore a backup made in ZHA or Zigbee2MQTT. Don't unplug the hub while it runs."
-    : "Write the " + option.title + " firmware again, in the version this OS release includes? The stored network is kept. Don't unplug the hub while it runs.";
-  $("yes").textContent = action === "set" ? "Erase and switch" : "Update";
+    : "Write the " + option.title + " firmware again, in the version this OS release includes? The stored network is kept. Don't unplug the hub while it runs.",
+    action === "set" ? "Erase and switch" : "Update",
+    () => post("api/switch", { action, firmware: option.name }));
+}
+
+// Ask, then run `work`, which ends in a job on the hub.
+function confirmed(question, button, work) {
+  $("question").textContent = question;
+  $("yes").textContent = button;
   $("yes").onclick = async () => {
     $("confirm").close();
     asked = Date.now();
     problem = "";
     drawn = "";
-    try { await post("api/switch", { action, firmware: option.name }); }
+    try { await work(); asked = Date.now(); }
     catch (e) { problem = e.message; asked = 0; }
     poll();
   };
   $("confirm").showModal();
 }
 $("no").onclick = () => $("confirm").close();
+
+$("factory-nvm").onchange = () => { $("nvm-label").hidden = $("factory-nvm").value !== "upload"; };
+$("factory").onclick = () => {
+  const gbl = $("factory-gbl").files[0], bin = $("factory-bin").files[0], nvm = $("factory-nvm").value;
+  if (!gbl || (nvm === "upload" && !bin)) { problem = "Choose the file first."; poll(); return; }
+  confirmed("Write the factory firmware to the Zigbee radio? Its current network is lost, and Home Assistant can't use the radio afterwards. Don't unplug the hub while it runs.", "Write factory firmware", async () => {
+    await post("api/upload/firmware", gbl);
+    if (nvm === "upload") await post("api/upload/nvm", bin);
+    await post("api/factory", { nvm });
+  });
+};
+$("zwave-backup").onclick = () => confirmed("Read the network from the Z-Wave radio? Z-Wave is off for about 2 minutes.", "Back up", () => post("api/zwave-backup", {}));
+$("zwave-file").onchange = () => { $("zwave-label").hidden = $("zwave-file").value !== "upload"; };
+$("zwave-restore").onclick = () => {
+  const file = $("zwave-file").value, bin = $("zwave-bin").files[0];
+  if (file === "upload" && !bin) { problem = "Choose the file first."; poll(); return; }
+  confirmed("Replace the network on the Z-Wave radio with " + (file === "upload" ? bin.name : file) + "? Stop Z-Wave JS first. It takes about 5 minutes. Losing power or restarting the hub meanwhile can break the radio for good.", "Restore", async () => {
+    if (file === "upload") await post("api/upload/zwave", bin);
+    await post("api/zwave-restore", { file });
+  });
+};
+
+function drawFiles(chip, files) {
+  $("files-" + chip).replaceChildren(...(files.length ? files.map(f => {
+    const row = el("div", "", "file"), a = el("a", f.file);
+    a.href = "api/backup/" + encodeURIComponent(f.file);
+    a.download = f.file;
+    row.append(a, el("span", new Date(f.time * 1000).toLocaleString(), "dim"));
+    return row;
+  }) : [el("p", "No backups on this hub.", "dim")]),
+  ...(files.length ? [el("p", "These files hold the network's keys. Keep them private.", "dim")] : []));
+}
 
 function draw(s) {
   // After a click, the buttons stay off until the hub's job shows up.
@@ -93,8 +189,22 @@ function draw(s) {
       row.append(text, b);
       box.append(row);
     }
+    if ($("extra-" + r.chip)) box.append($("extra-" + r.chip));
     return box;
   }));
+  for (const chip of ["efr32mg12", "zgm130s"]) drawFiles(chip, s.backups.filter(b => b.file.startsWith(chip)));
+  $("factory").disabled = $("zwave-backup").disabled = $("zwave-restore").disabled = busy;
+  const zwave = $("zwave-file"), names = [...s.backups.map(b => b.file).filter(f => f.startsWith("zgm130s-")), "upload"];
+  if (names.join() !== [...zwave.options].map(o => o.value).join()) {
+    const chosen = zwave.value;
+    zwave.replaceChildren(...names.map(n => new Option(n === "upload" ? "A file I downloaded earlier" : n, n)));
+    if (names.includes(chosen)) zwave.value = chosen;
+  }
+  zwave.onchange();
+  const onHub = s.backups.some(b => b.file === "efr32mg12-nvm3.bin"), choice = $("factory-nvm");
+  choice.options[0].disabled = !onHub;
+  if (!onHub && choice.value === "hub") choice.value = "upload";
+  choice.onchange();
 }
 
 async function poll() {
@@ -102,7 +212,7 @@ async function poll() {
     const r = await fetch("api/status");
     const s = await r.json();
     if (r.ok) draw(s);
-    else $("radios").replaceChildren(el("p", problem || s.error, "dim"));
+    else if (!document.querySelector("#radios section")) $("radios").replaceChildren(el("p", problem || s.error, "dim"));
   } catch (e) { /* the next poll tries again */ }
 }
 

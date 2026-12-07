@@ -184,13 +184,16 @@ Before that it runs `nvm-backup` for the ZGM130S and the EFR32MG12.
 `/usr/sbin/cube-radio` switches a radio to a firmware shipped in the OS image.
 The [Cube Radios app](../../radio-app/README.md) starts the same script through
 `cube2v0-eu-radio-switch@REQUEST.service`, where `REQUEST` is `status`,
-`set:FIRMWARE` or `update:FIRMWARE`.
+`set:FIRMWARE`, `update:FIRMWARE` or one of the others listed in the script.
 
 | Command | Effect |
 |---|---|
 | `cube-radio` | Shows each radio, its firmware and the alternatives |
 | `cube-radio set FIRMWARE` | Switches to `zigbee`, `thread` or `bluetooth`. Erases the network stored on the chip. |
 | `cube-radio update FIRMWARE` | Writes this image's build of the firmware the chip already runs, and keeps its network. Refuses if the chip runs something else. |
+| `cube-radio factory FILE.gbl` | Puts the factory Zigbee firmware back, with the NVM backup from the first boot. `--nvm FILE` takes another backup, `--no-nvm` none. Only takes files listed in `/usr/lib/cube2v0-eu/radio/factory-firmware`. |
+| `cube-radio zwave-backup` | Saves the Z-Wave NVM next to the first-boot backups |
+| `cube-radio zwave-restore FILE` | Writes a Z-Wave backup back. Use Z-Wave JS if you can: see [Restoring a Z-Wave backup](#restoring-a-z-wave-backup). |
 
 - It refuses while another process has the port open, and names the container.
 - Stock Zigbee firmware is backed up first, as on the first boot.
@@ -199,6 +202,37 @@ The [Cube Radios app](../../radio-app/README.md) starts the same script through
   `switch/`, and a line to
   `/usr/lib/cube2v0-eu/radio/catalog` in the rootfs overlay.
 - **Log:** `journalctl -u 'cube2v0-eu-radio-switch@*'`
+
+### Restoring a Z-Wave backup
+
+**Use Z-Wave JS.** It converts a backup before writing it, so it also takes the
+ones `nvm-restore` refuses. `cube_radio.py nvm-restore`, behind
+`cube-radio zwave-restore` and the app, is for when Z-Wave JS isn't an option.
+
+The ZGM130S can't be repaired: its bootloader takes only images signed with a key
+that isn't public, and there is no factory image to put back.
+
+**The end of the NVM is dangerous to write.** In Gecko SDK 4.4.6's ZGM130S library,
+`zpal_nvm_backup_write` erases the page that holds a write's *end* address, unless
+the write starts on a page boundary. A write up to the end of the NVM therefore
+tries to erase the page after it. Z-Wave JS warns that this page can hold the
+bootloader's keys. What the factory 7.11 firmware does isn't known.
+
+`nvm-restore` therefore:
+
+- refuses a backup whose last 4 bytes aren't `0xFF`, with no way to override it,
+  and leaves the blank end out when it writes. Many backups are refused: it depends
+  on where NVM3 was in its cycle through the pages.
+- refuses damaged files, and backups from another Z-Wave version than the chip runs.
+- saves the chip's current NVM first.
+- reads everything back before it restarts the chip, and makes up to 3 attempts. If
+  all fail, it doesn't restart the chip. Keep the hub powered, leave Z-Wave JS
+  stopped, and run it again.
+
+A power cut or hub restart during the write can still leave the chip with half an
+NVM. Whether the factory firmware starts up from that isn't known.
+
+Tested only against a simulated chip, never on a hub.
 
 ## Entering the bootloader without flashing
 

@@ -4,7 +4,7 @@
 name: Cube Radios
 version: "1.0.0"
 slug: cube_radio
-description: Switch the Cube's radios between Zigbee, Thread and Bluetooth firmware
+description: Switch the firmware on the Cube's radios, and download their backups
 url: https://github.com/stevew817/cube2v0-haos/tree/main/radio-app
 image: ghcr.io/stevew817/cube2v0-eu-radio-app
 arch:
@@ -17,3 +17,6 @@ panel_icon: mdi:radio-tower
 panel_title: Cube Radios
 # Starts cube2v0-eu-radio-switch@.service on the host, which does the work.
 host_dbus: true
+# Radio backups and uploads pass through here. They hold network keys.
+backup_exclude:
+  - transfer/*

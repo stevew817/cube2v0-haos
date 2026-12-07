@@ -189,9 +189,10 @@ power does fail, the next boot tries again.
 - The backups are in `/mnt/overlay/cube2v0-eu/radio-backup/` on the hub. OS
   updates leave them alone, but a device wipe or another `flash.sh flash` deletes
   them, and Home Assistant's own backups don't include them. Copy them off the
-  hub, and keep them private: they hold the networks' keys. See
-  [NVM backups](tools/radio/README.md#nvm-backups).
+  hub with the Cube Radios app, and keep them private: they hold the networks'
+  keys. See [NVM backups](tools/radio/README.md#nvm-backups).
 - `flash.sh backup` doesn't cover the radio chips. The factory Bluetooth firmware
   can't be put back, but the Futurehome software never used it. The Zigbee
-  firmware can, with the image from your own backup. Do that with the radio
-  tools before `flash.sh restore`, while the hub still runs Home Assistant OS.
+  firmware can, with the image from your own backup. Do that in the
+  [Cube Radios app](radio-app/DOCS.md#going-back-to-the-factory-zigbee-firmware)
+  before `flash.sh restore`, while the hub still runs Home Assistant OS.
