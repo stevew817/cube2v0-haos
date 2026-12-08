@@ -163,6 +163,19 @@ function drawFiles(chip, files) {
   ...(files.length ? [el("p", "These files hold the network's keys. Keep them private.", "dim")] : []));
 }
 
+// What a radio runs when that is none of its options.
+const SWITCH = " Switch to one of these:";
+const STATES = {
+  "futurehome": "It still runs the factory firmware, which Home Assistant can't use." + SWITCH,
+  "bgapi-ncp": "It still runs the factory firmware, which Home Assistant can't use." + SWITCH,
+  "futurehome-bootloader": "It has no working firmware, probably because an update was interrupted." + SWITCH,
+  "gecko-bgapi-dfu": "It has no working firmware, probably because an update was interrupted." + SWITCH,
+  "unknown": "The radio doesn't answer.",
+  "absent": "The radio wasn't found.",
+  "in-use": "Another app or integration is using the radio, so its firmware wasn't checked.",
+  "zwave-serialapi": "Runs the factory Z-Wave firmware, which Z-Wave JS works with.",
+};
+
 function draw(s) {
   // After a click, the buttons stay off until the hub's job shows up.
   const waiting = Date.now() - asked < 5000;
@@ -179,7 +192,9 @@ function draw(s) {
     const box = document.createElement("section");
     box.append(el("h2", CHIPS[r.chip] || r.chip));
     const known = r.options.some(o => o.current);
-    box.append(el("div", (known ? "" : "Firmware: " + r.firmware + ". ") + "Port: " + (r.port || "unknown"), "dim"));
+    box.append(el("div", "Port: " + (r.port || "unknown"), "dim"));
+    if (!known) box.append(el("p", (STATES[r.firmware] || "Firmware: " + r.firmware + ".")
+      + (r.firmware === "unknown" && r.options.length ? " Switching it to one of these may still work:" : "")));
     for (const o of r.options) {
       const row = el("div", "", "option"), text = document.createElement("div");
       text.append(el("div", o.title + (o.current ? " (running)" : ""), o.current ? "current" : ""), el("div", o.settings, "dim"));

@@ -130,7 +130,7 @@ mg12_port() {
 # No flow control, although the port is wired for it: firmware that doesn't
 # drive CTS (stock) would leave the request unsent, and closing the port then
 # blocks for 30 s per probe. The replies are short enough to do without.
-detect_efr32mg12() {
+identify_efr32mg12() {
     local port=$1 r baud
     r=$(probe "$port" 115200 -crtscts "1a c0 38 bc 7e" 2.5)
     if reply_has "$r" "c1 02"; then echo ezsp; return; fi
@@ -142,8 +142,39 @@ detect_efr32mg12() {
     # their ping, answered with a status byte.
     r=$(probe "$port" 115200 -crtscts "aa 00 20 00 36" 0.6)
     if reply_has "$r" "40 00 98"; then echo futurehome-bootloader; return; fi
-    if reply_has "$r" "40 00 04"; then echo futurehome; return; fi
+    if reply_has "$r" "aa 01 40 00"; then echo futurehome; return; fi
     echo unknown
+}
+
+# Pulse nRESET (GPIO1_A0, active low) and release it to an input again: the
+# module pulls it up.
+reset_efr32mg12() {
+    local chip n="" gpio
+    for chip in /sys/class/gpio/gpiochip*; do
+        [ "$(cat "$chip/label" 2>/dev/null)" = gpio1 ] && n=$(cat "$chip/base")
+    done
+    [ -n "$n" ] || return 1
+    gpio=/sys/class/gpio/gpio$n
+    [ -e "$gpio" ] || echo "$n" > /sys/class/gpio/export || return 1
+    echo low > "$gpio/direction"
+    sleep 0.05
+    echo in > "$gpio/direction"
+    echo "$n" > /sys/class/gpio/unexport
+    sleep 2     # for the firmware to start
+}
+
+# Reset the chip on the first run after a boot: it has been silent after every
+# restart of the hub that was checked, whatever firmware it had, until it was
+# reset. The cause isn't known. Later runs reset it only if nothing answers.
+detect_efr32mg12() {
+    local fw=unknown
+    [ -e "$STATE" ] && fw=$(identify_efr32mg12 "$1")
+    if [ "$fw" = unknown ]; then
+        log "efr32mg12: resetting it" >&2
+        reset_efr32mg12 || log "efr32mg12: the reset failed" >&2
+        fw=$(identify_efr32mg12 "$1")
+    fi
+    echo "$fw"
 }
 
 # ZHA and Zigbee2MQTT open the port themselves.

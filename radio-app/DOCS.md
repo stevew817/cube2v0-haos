@@ -19,6 +19,10 @@ that came with this OS release and keeps the network.
 If writing fails, try again: the radio stays in its bootloader and can still be
 written to.
 
+If the page says a radio still runs the factory firmware, switch it to the one you
+want. That happens if the hub was upgraded from an OS version that didn't replace
+it, or if that failed. The factory Zigbee network is backed up first.
+
 ## Backups
 
 The files on this page hold your networks' keys. Keep them private.

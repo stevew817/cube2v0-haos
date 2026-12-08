@@ -2,7 +2,7 @@
 # The version is also the container's tag on GHCR: raise it with every change
 # to this folder (see README.md).
 name: Cube Radios
-version: "1.0.0"
+version: "1.0.1"
 slug: cube_radio
 description: Switch the firmware on the Cube's radios, and download their backups
 url: https://github.com/stevew817/cube2v0-haos/tree/main/radio-app
