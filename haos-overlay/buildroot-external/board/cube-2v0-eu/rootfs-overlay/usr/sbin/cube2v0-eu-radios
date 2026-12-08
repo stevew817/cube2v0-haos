@@ -163,14 +163,16 @@ reset_efr32mg12() {
     sleep 2     # for the firmware to start
 }
 
-# After a restart of the hub the chip can be silent, whatever firmware it
-# has, until it is reset. The cause isn't known.
+# Reset the chip on the first run after a boot: it has been silent after every
+# restart of the hub that was checked, whatever firmware it had, until it was
+# reset. The cause isn't known. Later runs reset it only if nothing answers.
 detect_efr32mg12() {
-    local fw
-    fw=$(identify_efr32mg12 "$1")
+    local fw=unknown
+    [ -e "$STATE" ] && fw=$(identify_efr32mg12 "$1")
     if [ "$fw" = unknown ]; then
-        log "efr32mg12: no answer, resetting it" >&2
-        reset_efr32mg12 && fw=$(identify_efr32mg12 "$1")
+        log "efr32mg12: resetting it" >&2
+        reset_efr32mg12 || log "efr32mg12: the reset failed" >&2
+        fw=$(identify_efr32mg12 "$1")
     fi
     echo "$fw"
 }

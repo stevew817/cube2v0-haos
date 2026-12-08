@@ -296,8 +296,8 @@ open, waits for the boot messages to drain, and runs the probes once more. The
 result is then marked "answered only after an nRESET pulse". On one hub the
 stock EFR32MG12 firmware was silent hours after power-on and answered normally
 after a reset. On the same model, our Thread RCP was silent after a hub restart,
-also until a reset. The cause isn't known, so `cube2v0-eu-radios` resets a silent
-EFR32MG12 at boot too. `--no-reset` disables this here.
+also until a reset. The cause isn't known, so `cube2v0-eu-radios` resets the
+EFR32MG12 at every boot. `--no-reset` disables this here.
 
 The last probe sends a newline, which makes a Gecko bootloader reprint its menu.
 That identifies a chip with no valid application.
