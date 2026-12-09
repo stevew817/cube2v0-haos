@@ -651,6 +651,26 @@ run_inside_container() {
   git config --global --add safe.directory "${OS_DIR}" 2>/dev/null || true
   git config --global --add safe.directory "${ROOT_DIR}" 2>/dev/null || true
 
+  # Download every source first and retry, so that a short outage at one
+  # upstream (a 502 from gopkg.in during Go vendoring, a timeout at
+  # ftp.denx.de) does not fail the build hours in. Buildroot falls back to
+  # sources.buildroot.net only after the upstream fails, and that mirror
+  # lacks HAOS-only packages such as tempio, so its 404 is not the cause.
+  log "Downloading sources for ${BOARD_TARGET}"
+  (
+    cd "${OS_DIR}"
+    make "${BOARD_TARGET}-config" "O=${br_out_rel}"
+    local attempt
+    for attempt in 1 2 3; do
+      if make source "O=${br_out_rel}"; then
+        exit 0
+      fi
+      [[ "${attempt}" -lt 3 ]] || exit 1
+      log "Source download failed (attempt ${attempt} of 3); retrying in 60 s"
+      sleep 60
+    done
+  ) || die "Source download failed after 3 attempts"
+
   log "Building ${BOARD_TARGET} (O=${br_out_rel} → ${br_out_abs})"
   (
     cd "${OS_DIR}"

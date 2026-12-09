@@ -59,16 +59,38 @@ jobs:
         env:
           VERSION_SUFFIX: ${{ inputs.version_suffix }}
           CLEAN_BUILD: ${{ inputs.clean_build }}
+        # The full log goes to build-log/build.log (uploaded below). The
+        # console shows only steps, warnings and errors; on failure it also
+        # shows the last 300 lines of the full log.
         run: |
+          set -o pipefail
           args=()
           if [ "${CLEAN_BUILD}" = "true" ]; then
             args+=(--clean-build)
           fi
-          ./build.sh "${args[@]}" --version-suffix "${VERSION_SUFFIX}"
+          mkdir -p build-log
+          status=0
+          ./build.sh "${args[@]}" --version-suffix "${VERSION_SUFFIX}" 2>&1 \
+            | tee build-log/build.log \
+            | awk -f scripts/filter-build-log.awk || status=$?
+          if [ "${status}" -ne 0 ]; then
+            echo "==> Build failed; last 300 lines of the full log:"
+            tail -n 300 build-log/build.log
+          fi
+          exit "${status}"
 
       - name: Remove signing key
         if: always()
         run: rm -f key.pem
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log
+          path: build-log/build.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload image
         uses: actions/upload-artifact@v7

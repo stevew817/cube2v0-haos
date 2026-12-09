@@ -1,5 +1,6 @@
 /output/
 /log/
+/build-log/
 /tmp/
 /*backup*/
 /.host-ca-bundle.crt
