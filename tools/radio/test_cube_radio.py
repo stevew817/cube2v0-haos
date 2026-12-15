@@ -71,6 +71,22 @@ class SilentRadio(FakeRadio):
         return b""
 
 
+class CanFloodRadio(FakeRadio):
+    """Floods Z-Wave CAN (0x18) unceasingly. zw_request resets its deadline on
+    every CAN, so without a hard cap this wedges a probe forever."""
+
+    def _run(self):
+        while not self._stop:
+            try:
+                os.write(self.master, b"\x18" * 16)
+            except OSError:
+                return
+            time.sleep(0.01)
+
+    def handle(self):
+        return b""
+
+
 class StockBgapi(FakeRadio):
     BOOT = bytes.fromhex("a0 12 01 00 02 00 0d 00 09 00 95 01 03 00 0a 01 01 00 a7 01 5b bf")
 
@@ -947,6 +963,36 @@ class Detect(unittest.TestCase):
             cr.pulse_reset = real
             fake.close()
         self.assertIsNone(r["detected"])
+
+
+class ProbeBudget(unittest.TestCase):
+    def test_busy_port_times_out_instead_of_hanging(self):
+        # A port a host is already driving can leave a probe waiting on a reply
+        # that never comes (here a relentless CAN flood). The per-radio budget
+        # must end it quickly and report it, not hang detect.
+        fake = CanFloodRadio()
+        try:
+            radio = next(r for r in cr.RADIOS if r.key == "zgm130s")
+            ctx = cr.ProbeContext(allow_reset=False, budget=2.0)
+            start = time.monotonic()
+            r = cr.detect_radio(radio, fake.path, ctx)
+            elapsed = time.monotonic() - start
+            self.assertTrue(r["timed_out"])
+            self.assertIsNone(r["detected"])
+            self.assertLess(elapsed, 6.0)
+        finally:
+            fake.close()
+
+    def test_live_radio_does_not_hit_budget(self):
+        # A radio that answers is detected well within the budget, untouched.
+        fake = StockZwave()
+        try:
+            radio = next(r for r in cr.RADIOS if r.key == "zgm130s")
+            r = cr.detect_radio(radio, fake.path, cr.ProbeContext(allow_reset=False, budget=10.0))
+            self.assertNotIn("timed_out", r)
+            self.assertEqual(r["detected"]["version"], "Z-Wave 7.11")
+        finally:
+            fake.close()
 
 
 class Bg22Bootloader(unittest.TestCase):

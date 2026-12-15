@@ -48,6 +48,7 @@ import signal
 import struct
 import sys
 import termios
+import threading
 import time
 import zlib
 from typing import Callable, Optional
@@ -203,6 +204,7 @@ class Detection:
 @dataclasses.dataclass
 class ProbeContext:
     allow_reset: bool = True
+    budget: float = 15.0  # wall-clock cap per radio, so a busy port cannot hang
 
 
 @dataclasses.dataclass
@@ -738,6 +740,10 @@ def zw_request(port: SerialPort, func: int, timeout: float = 1.6,
     for _attempt in range(3):
         port.write(zw_frame(func, params))
         deadline = time.monotonic() + timeout
+        # A hard per-attempt cap: a contended port can send CAN (or framing
+        # noise) without end, and the CAN branch below keeps extending the
+        # deadline, so bound the whole attempt to keep detection from hanging.
+        hard = time.monotonic() + timeout + 1.5
         can = False
         while True:
             while port.buf and port.buf[0] in (ZW_ACK, ZW_NAK):
@@ -747,7 +753,7 @@ def zw_request(port: SerialPort, func: int, timeout: float = 1.6,
                 # follows; take and ACK it below, then send ours again.
                 del port.buf[0]
                 can = True
-                deadline = time.monotonic() + 0.5
+                deadline = min(time.monotonic() + 0.5, hard)
             while port.buf and port.buf[0] not in (ZW_SOF, ZW_CAN):
                 del port.buf[0]
             if len(port.buf) >= 2 and port.buf[0] == ZW_SOF and len(port.buf) >= 2 + port.buf[1]:
@@ -992,6 +998,37 @@ def port_users(path: str) -> list:
     return sorted(set(users))
 
 
+class ProbeTimeout(Exception):
+    """A per-radio probe budget ran out (see probe_budget)."""
+
+
+@contextlib.contextmanager
+def probe_budget(seconds: float):
+    """Bound a block of probing to `seconds` of wall-clock time.
+
+    Detection must never hang, even on a port that another process (possibly
+    one port_users cannot see, e.g. in another PID namespace) is driving: the
+    stock Serial APIs can stall a probe on a contended line. SIGALRM guarantees
+    the block returns -- a blocking read/write is interrupted and ProbeTimeout
+    is raised. Where SIGALRM is unavailable (not Linux, or not the main thread)
+    this is a no-op and the per-read deadlines still apply.
+    """
+    if not hasattr(signal, "SIGALRM") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _fire(_signum, _frame):
+        raise ProbeTimeout()
+
+    previous = signal.signal(signal.SIGALRM, _fire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 # --------------------------------------------------------------------------
 # Detection driver
 # --------------------------------------------------------------------------
@@ -1014,19 +1051,28 @@ def detect_radio(radio: Radio, port_path: Optional[str], ctx: ProbeContext,
         return result
 
     try:
-        det = run_probes(radio, port_path, ctx)
-        if det is None and ctx.allow_reset:
-            # A chip can be wedged rather than absent: the stock EFR32MG12
-            # was once found silent hours after power-on, for no known
-            # reason, and answered normally after an nRESET pulse. Reboot
-            # it with the port open and try once more.
-            if reset_with_port_open(radio, port_path):
-                result["reset"] = True
-                det = run_probes(radio, port_path, ctx)
-            else:
-                result["error"] = ("no known protocol answered, and nRESET could not be "
-                                   "pulsed (needs a privileged container)")
-                return result
+        with probe_budget(ctx.budget):
+            det = run_probes(radio, port_path, ctx)
+            if det is None and ctx.allow_reset:
+                # A chip can be wedged rather than absent: the stock EFR32MG12
+                # was once found silent hours after power-on, for no known
+                # reason, and answered normally after an nRESET pulse. Reboot
+                # it with the port open and try once more.
+                if reset_with_port_open(radio, port_path):
+                    result["reset"] = True
+                    det = run_probes(radio, port_path, ctx)
+                else:
+                    result["error"] = ("no known protocol answered, and nRESET could not be "
+                                       "pulsed (needs a privileged container)")
+                    return result
+    except ProbeTimeout:
+        # A port someone else holds open (a radio in active use) can leave a
+        # probe waiting on a reply that never comes; report it and move on so
+        # one busy radio does not stall detection of the others.
+        result["timed_out"] = True
+        result["error"] = (f"no response within {ctx.budget:.0f}s "
+                            "(port in use, or firmware wedged)")
+        return result
     except OSError as e:
         result["error"] = f"{port_path}: {e.strerror or e}"
         return result
