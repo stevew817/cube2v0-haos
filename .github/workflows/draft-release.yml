@@ -53,6 +53,14 @@ jobs:
           ./scripts/merge-update-channel.sh "${version}" channel
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
+      - name: Check upgrade gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.bundle.outputs.version }}
+        # The release being created counts: it will satisfy a gate at its version.
+        run: ./scripts/check-upgrade-gates.sh channel "${VERSION}"
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
