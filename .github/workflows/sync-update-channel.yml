@@ -74,6 +74,11 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: ./scripts/check-upgrade-gates.sh fresh
 
+      - name: Check for a newer upstream OS
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: ./scripts/check-upstream-os.sh fresh "${TAG}"
+
       - name: Compare
         id: compare
         run: |

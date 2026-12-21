@@ -67,6 +67,12 @@ on the run when a gate above 18.5 has no published release here. When you see
 that warning, build and release that exact version, or devices sent through
 the gate fail to download their OS update.
 
+**Sync update channel** also runs `scripts/check-upstream-os.sh`, which warns
+when upstream stable or beta lists a HAOS minor or major (such as 18.6 or 19.0)
+newer than our latest release. Patch releases and dev nightlies are not
+reported. That warning means a port is due: see
+[Bumping the upstream tree](#bumping-the-upstream-tree).
+
 The bundle URL is versioned, so an older bundle stays downloadable after a
 newer release becomes latest. Installing the OS update still needs a reboot.
 The data partition is not rewritten.
