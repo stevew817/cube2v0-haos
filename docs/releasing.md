@@ -51,6 +51,14 @@ the latest release:
 https://github.com/stevew817/cube2v0-haos/releases/latest/download/{channel}.json
 ```
 
+Everything in the channel files apart from `hassos.cube2v0-eu` and `ota` comes
+from upstream, including the Core, Supervisor, and plugin versions devices are
+offered. **Sync update channel** runs every hour (and on demand), rebuilds the
+three files from upstream for the latest release's tag, and replaces the
+release assets that changed. The run summary shows the diff. Without it,
+devices stay on the Core and Supervisor versions that were current when the
+release was made.
+
 The bundle URL is versioned, so an older bundle stays downloadable after a
 newer release becomes latest. Installing the OS update still needs a reboot.
 The data partition is not rewritten.

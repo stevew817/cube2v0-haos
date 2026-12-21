@@ -1,0 +1,108 @@
+name: Sync update channel
+
+# Devices read {stable,beta,dev}.json from the latest release. Those files are
+# upstream version manifests with only hassos.cube2v0-eu and ota replaced, so
+# they go stale as soon as upstream ships a new Core, Supervisor, or plugin.
+# This job rebuilds them from upstream and replaces the release assets when
+# anything changed.
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-update-channel
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Find latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Without a tag, gh picks the release GitHub serves as
+          # /releases/latest, which is the one devices read.
+          tag="$(gh release view --json tagName -q .tagName)"
+          if [ -z "${tag}" ]; then
+            echo "No latest release" >&2
+            exit 1
+          fi
+          echo "Latest release: ${tag}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download current channel files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p current
+          gh release download "${TAG}" --dir current \
+            --pattern stable.json --pattern beta.json --pattern dev.json
+          for channel in stable beta dev; do
+            # The OS version in the release must match its tag, or rebuilding
+            # from the tag would point devices at a different bundle.
+            got="$(jq -er '.hassos["cube2v0-eu"]' "current/${channel}.json")"
+            if [ "${got}" != "${TAG}" ]; then
+              echo "${channel}.json on ${TAG} has hassos.cube2v0-eu ${got}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Rebuild from upstream
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: ./scripts/merge-update-channel.sh "${TAG}" fresh
+
+      - name: Compare
+        id: compare
+        run: |
+          set -euo pipefail
+          changed=""
+          for channel in stable beta dev; do
+            if diff -u \
+                 --label "current/${channel}.json" <(jq -S . "current/${channel}.json") \
+                 --label "fresh/${channel}.json" <(jq -S . "fresh/${channel}.json") \
+                 > "${channel}.diff"; then
+              echo "${channel}.json: up to date"
+            else
+              echo "${channel}.json: changed"
+              ha_old="$(jq -r '.homeassistant.default // "-"' "current/${channel}.json")"
+              ha_new="$(jq -r '.homeassistant.default // "-"' "fresh/${channel}.json")"
+              {
+                echo "### ${channel}.json (Core ${ha_old} -> ${ha_new})"
+                echo '```diff'
+                cat "${channel}.diff"
+                echo '```'
+              } >> "${GITHUB_STEP_SUMMARY}"
+              changed="${changed} fresh/${channel}.json"
+            fi
+          done
+          echo "files=${changed# }" >> "${GITHUB_OUTPUT}"
+
+      - name: Replace release assets
+        if: steps.compare.outputs.files != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.latest.outputs.tag }}
+          FILES: ${{ steps.compare.outputs.files }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086 # FILES is a space-separated list
+          gh release upload "${TAG}" --clobber ${FILES}
+          echo "Updated on ${TAG}: ${FILES}"
