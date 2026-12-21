@@ -59,6 +59,14 @@ release assets that changed. The run summary shows the diff. Without it,
 devices stay on the Core and Supervisor versions that were current when the
 release was made.
 
+The channel files also keep upstream's `hassos-upgrade` map. A gate such as
+`"19": "19.2"` makes Supervisor install 19.2 before it lets a device move past
+major 19, and it downloads that version from this repo. Both **Sync update
+channel** and **Release OS** run `scripts/check-upgrade-gates.sh`, which warns
+on the run when a gate above 18.5 has no published release here. When you see
+that warning, build and release that exact version, or devices sent through
+the gate fail to download their OS update.
+
 The bundle URL is versioned, so an older bundle stays downloadable after a
 newer release becomes latest. Installing the OS update still needs a reboot.
 The data partition is not rewritten.

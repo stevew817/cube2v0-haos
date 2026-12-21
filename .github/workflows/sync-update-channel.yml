@@ -68,6 +68,12 @@ jobs:
           TAG: ${{ steps.latest.outputs.tag }}
         run: ./scripts/merge-update-channel.sh "${TAG}" fresh
 
+      - name: Check upgrade gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: ./scripts/check-upgrade-gates.sh fresh
+
       - name: Compare
         id: compare
         run: |
