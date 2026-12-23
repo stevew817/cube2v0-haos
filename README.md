@@ -119,6 +119,14 @@ to settings -> storage, and tell it to move the data partition onto the drive.
 If you don't do this, then it will be impossible to install Zigbee or Z-Wave
 support since the built-in 8GB eMMC is too small to load extra apps.
 
+> [!TIP]
+> The quality of the USB drive seems to matter. If the hub doesn't relaunch
+> Home Assistant after reboot (hub can be ping'ed, but the web UI doesn't answer),
+> it might be due to a failed disk write on migration. You can try the same
+> drive again after fully wiping it from a computer, or try with a different
+> make/model. Home Assistant should be back in its previous state when rebooted
+> without the failed stick plugged in.
+
 ### Reflashing the radio firmwares
 
 The OS image automatically reflashes the EFR32MG12 with Zigbee firmware, and
